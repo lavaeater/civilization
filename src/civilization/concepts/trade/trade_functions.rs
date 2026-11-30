@@ -107,7 +107,64 @@ pub struct AiOfferPlan {
 /// taken.) What it gives is whatever costs it least, never a card it asks
 /// for. Offers that would not leave the AI better off are not made.
 pub fn plan_ai_offers(holdings: &HashMap<TradeCard, usize>, max_offers: usize) -> Vec<AiOfferPlan> {
-    plan_offers(holdings, max_offers, None)
+    plan_offers(holdings, max_offers, None, None, None)
+}
+
+/// Offers to one partner that ask only for cards it is known to hold
+/// (`partner_holds`: card -> at least this many) and give, where we can, the
+/// cards it said it wants. `dump_allowance` as in [`plan_ai_dump_offers`]
+/// when the AI has a calamity to pass on.
+pub fn plan_ai_offers_to(
+    holdings: &HashMap<TradeCard, usize>,
+    partner_holds: &HashMap<TradeCard, usize>,
+    partner_wants: Option<&bevy::platform::collections::HashSet<TradeCard>>,
+    max_offers: usize,
+    dump_allowance: Option<i32>,
+) -> Vec<AiOfferPlan> {
+    plan_offers(
+        holdings,
+        max_offers,
+        dump_allowance,
+        Some(partner_holds),
+        partner_wants,
+    )
+}
+
+/// The two cards to name when giving from `rest`: cards the partner wants
+/// first (the cheapest of them to lose), then the cheapest of the others.
+fn cards_to_name(
+    rest: &HashMap<TradeCard, usize>,
+    partner_wants: Option<&bevy::platform::collections::HashSet<TradeCard>>,
+) -> HashMap<TradeCard, usize> {
+    let Some(wanted) = partner_wants else {
+        return cheapest_cards_to_give(rest, 2);
+    };
+    let liked: HashMap<TradeCard, usize> = rest
+        .iter()
+        .filter(|(c, _)| wanted.contains(*c))
+        .map(|(c, n)| (*c, *n))
+        .collect();
+    let mut named = cheapest_cards_to_give(&liked, 2);
+    let picked: usize = named.values().sum();
+    if picked < 2 {
+        let others = minus(rest, &named);
+        for (card, n) in cheapest_cards_to_give(&others, 2 - picked) {
+            *named.entry(card).or_insert(0) += n;
+        }
+    }
+    named
+}
+
+/// `holdings` without `taken`.
+fn minus(
+    holdings: &HashMap<TradeCard, usize>,
+    taken: &HashMap<TradeCard, usize>,
+) -> HashMap<TradeCard, usize> {
+    holdings
+        .iter()
+        .map(|(c, n)| (*c, n.saturating_sub(taken.get(c).copied().unwrap_or(0))))
+        .filter(|(_, n)| *n > 0)
+        .collect()
 }
 
 /// Offers for an AI holding a tradable calamity, which goes out as a hidden
@@ -118,13 +175,15 @@ pub fn plan_ai_dump_offers(
     max_offers: usize,
     allowance: i32,
 ) -> Vec<AiOfferPlan> {
-    plan_offers(holdings, max_offers, Some(allowance))
+    plan_offers(holdings, max_offers, Some(allowance), None, None)
 }
 
 fn plan_offers(
     holdings: &HashMap<TradeCard, usize>,
     max_offers: usize,
     dump_allowance: Option<i32>,
+    partner_holds: Option<&HashMap<TradeCard, usize>>,
+    partner_wants: Option<&bevy::platform::collections::HashSet<TradeCard>>,
 ) -> Vec<AiOfferPlan> {
     let held: usize = holdings
         .iter()
@@ -144,8 +203,14 @@ fn plan_offers(
         .map(|(c, _)| c.value())
         .max()
         .unwrap_or(0);
+    // Known to be held by the partner: ask for those, whatever their face
+    // value. Otherwise stay within reach.
     let mut wants: Vec<(TradeCard, usize)> = TradeCard::iter()
-        .filter(|c| c.is_commodity() && c.value() <= max_own_value)
+        .filter(TradeCardTrait::is_commodity)
+        .filter(|c| match partner_holds {
+            Some(holds) => holds.get(c).copied().unwrap_or(0) > 0,
+            None => c.value() <= max_own_value,
+        })
         .map(|c| {
             (
                 c,
@@ -156,30 +221,47 @@ fn plan_offers(
     wants.sort_by_key(|(c, gain)| (std::cmp::Reverse(*gain), format!("{c:?}")));
     wants.truncate(5);
 
-    let mut plans: Vec<AiOfferPlan> = wants
+    // Two different cards, or two of one the partner is known to hold twice.
+    let mut pairs: Vec<((TradeCard, usize), (TradeCard, usize))> =
+        wants.iter().copied().tuple_combinations().collect();
+    if let Some(holds) = partner_holds {
+        for (card, _) in &wants {
+            if holds.get(card).copied().unwrap_or(0) >= 2 {
+                let have = holdings.get(card).copied().unwrap_or(0);
+                let both = value_of_receiving(*card, have) + value_of_receiving(*card, have + 1);
+                pairs.push(((*card, both), (*card, 0)));
+            }
+        }
+    }
+
+    let mut plans: Vec<AiOfferPlan> = pairs
         .iter()
-        .tuple_combinations()
         .filter_map(|((a, gain_a), (b, gain_b))| {
             let rest: HashMap<TradeCard, usize> = holdings
                 .iter()
                 .filter(|(c, _)| *c != a && *c != b)
                 .map(|(c, n)| (*c, *n))
                 .collect();
-            let give = cheapest_cards_to_give(&rest, paid);
-            if give.values().sum::<usize>() < paid {
+            // Name two cards (what the partner wants, if known); the rest
+            // of what is paid is the cheapest left.
+            let named = cards_to_name(&rest, partner_wants);
+            let mut give = named.clone();
+            for (card, n) in cheapest_cards_to_give(&minus(&rest, &named), paid.saturating_sub(2)) {
+                *give.entry(card).or_insert(0) += n;
+            }
+            if give.values().sum::<usize>() < paid || named.values().sum::<usize>() < 2 {
                 return None;
             }
             let cost = giving_cost(&rest, &give);
-            // The third (hidden) card is the one cheapest_cards_to_give picked
-            // last; name the other two.
-            let named = cheapest_cards_to_give(&rest, 2);
             let gain = (gain_a + gain_b) as i32 - cost as i32;
             if gain <= -dump_allowance.unwrap_or(0) {
                 return None;
             }
+            let mut want = HashMap::from([(*a, 1)]);
+            *want.entry(*b).or_insert(0) += 1;
             Some(AiOfferPlan {
                 give: named,
-                want: HashMap::from([(*a, 1), (*b, 1)]),
+                want,
                 gain,
             })
         })
@@ -439,5 +521,31 @@ mod offer_plan_tests {
         let (before, after) = offer_hand_values(&hand, &giving, 1, &receiving);
         assert_eq!(before, 9 + 2 + 3);
         assert_eq!(after, 16);
+    }
+
+    #[test]
+    fn to_a_known_partner_it_asks_for_what_they_hold_and_gives_what_they_want() {
+        let mine = hand(&[
+            (TradeCard::Ochre, 1),
+            (TradeCard::Hides, 1),
+            (TradeCard::Salt, 3),
+            (TradeCard::Grain, 1),
+        ]);
+        // They hold two Iron and want Grain.
+        let theirs = hand(&[(TradeCard::Iron, 2)]);
+        let wants = bevy::platform::collections::HashSet::from([TradeCard::Grain]);
+        let plans = plan_ai_offers_to(&mine, &theirs, Some(&wants), 5, None);
+        assert_ne!(plans.len(), 0);
+        for plan in &plans {
+            assert_eq!(
+                plan.want,
+                hand(&[(TradeCard::Iron, 2)]),
+                "only what they hold"
+            );
+            assert_eq!(plan.give.get(&TradeCard::Grain), Some(&1), "what they want");
+            assert_eq!(plan.give.values().sum::<usize>(), 2);
+        }
+        let nothing_known = plan_ai_offers_to(&mine, &HashMap::default(), None, 5, None);
+        assert!(nothing_known.is_empty(), "no guessing at a known hand");
     }
 }

@@ -8,7 +8,8 @@ use crate::civilization::concepts::trade::trade_components::{
 };
 use crate::civilization::concepts::trade::trade_events::SendTradingCardsCommand;
 use crate::civilization::concepts::trade::trade_functions::{
-    cheapest_cards_to_give, describe_outcome, plan_ai_dump_offers, plan_ai_offers,
+    AiOfferPlan, cheapest_cards_to_give, describe_outcome, plan_ai_dump_offers, plan_ai_offers,
+    plan_ai_offers_to,
 };
 use crate::civilization::concepts::trade::trade_inbox::{
     InboxCardContainer, InboxCounterText, MyDealsContainer, OnTheTableContainer, OnTheTableTitle,
@@ -2265,12 +2266,17 @@ pub fn despawn_settlement_modal(
 // AI TRADE BEHAVIOR
 // ============================================================================
 
-/// AI creates trade offers based on their cards and needs
-/// Open offers one AI keeps on the table at a time.
-pub const AI_MAX_OPEN_OFFERS: usize = 3;
-/// Deals a calamity holder cycles through, AI_MAX_OPEN_OFFERS at a time.
+/// Proposals one AI makes in a round, each to a different player; at most
+/// one of them to someone who did not write to it (its one reply).
+pub const AI_PROPOSALS_PER_ROUND: usize = 3;
+/// Deals an AI weighs per partner.
 const AI_DUMP_PLANS: usize = 10;
+/// How much asking for cards a partner surely holds beats guessing.
+const KNOWN_HOLDINGS_BONUS: f32 = 4.0;
 
+/// Each round an AI proposes deals: to each player who wrote to it (free)
+/// and to one more (its reply), asking for cards they are known to hold and
+/// giving, where it can, the cards they said they want.
 pub fn ai_create_trade_offers(
     mut commands: Commands,
     ai_players: Query<
@@ -2291,7 +2297,7 @@ pub fn ai_create_trade_offers(
     mut replies: ResMut<RepliesUsed>,
 ) {
     let mut rng = rand::rng();
-    let table = TableKnowledge::from_talk(talk.iter());
+    let table = TableKnowledge::from_talk(talk.iter()).with_offers(existing_offers.iter());
     let last_round = rounds.round.saturating_sub(1);
     for (ai_entity, ai_name, ai_cards, _, personality, trust) in &ai_players {
         // Answering who sent us something is free; anyone else costs the
@@ -2308,37 +2314,19 @@ pub fn ai_create_trade_offers(
             continue;
         }
         let holds_calamity = ai_cards.has_tradeable_calamity();
-        // (addressee, asked-for cards) of the proposals it has out.
-        let open: Vec<(Option<Entity>, HashMap<TradeCard, usize>)> = existing_offers
-            .iter()
-            .filter(|o| o.creator == ai_entity && o.is_open())
-            .map(|o| (o.target, o.wanting_guaranteed.clone()))
-            .collect();
-        if open.len() >= AI_MAX_OPEN_OFFERS {
-            continue;
-        }
-
+        let ai_card_counts: HashMap<TradeCard, usize> =
+            ai_cards.commodity_cards().into_iter().collect();
+        let allowance = holds_calamity.then(|| calamity_dump_allowance(&personality.weights));
         // A commodity set of n cards is worth face_value x n^2 (rule 28.2):
         // ask for cards that grow our sets, give the ones that cost least.
         // A calamity holder pays to get rid of it.
-        let ai_card_counts: HashMap<TradeCard, usize> =
-            ai_cards.commodity_cards().into_iter().collect();
-        let plans = if holds_calamity {
-            plan_ai_dump_offers(
-                &ai_card_counts,
-                AI_DUMP_PLANS,
-                calamity_dump_allowance(&personality.weights),
-            )
-        } else {
-            plan_ai_offers(&ai_card_counts, AI_DUMP_PLANS)
+        let generic = match allowance {
+            Some(allowance) => plan_ai_dump_offers(&ai_card_counts, AI_DUMP_PLANS, allowance),
+            None => plan_ai_offers(&ai_card_counts, AI_DUMP_PLANS),
         };
         // Holding Treachery: aim one proposal at the player whose city we'd
         // most like to take (rule 30.221).
-        let aiming = ai_cards.number_of_cards_for_trade_card(TradeCard::Treachery) > 0
-            && !existing_offers
-                .iter()
-                .any(|o| o.creator == ai_entity && o.is_open());
-        let victim = if aiming {
+        let victim = if ai_cards.number_of_cards_for_trade_card(TradeCard::Treachery) > 0 {
             let others: Vec<(Entity, usize)> = traders
                 .iter()
                 .filter(|(p, _, _)| *p != ai_entity)
@@ -2348,107 +2336,131 @@ pub fn ai_create_trade_offers(
         } else {
             None
         };
-        // Every proposal is made to one player: the one the talk says fits
-        // the deal best (wants what we give, has what we want, spoke to us),
-        // with a little chance mixed in so the quiet get offers too.
-        let partners: Vec<Entity> = traders
-            .iter()
-            .map(|(p, _, _)| p)
-            .filter(|p| *p != ai_entity)
-            .collect();
-        // Weigh every deal against every partner: the talk decides the pair,
-        // and among equally good fits the more profitable deal (earlier in
-        // `plans`) wins.
-        let plan_count = plans.len().max(1) as f32;
-        let reply_left = !replies.0.contains(&ai_entity);
-        let choice = plans
-            .into_iter()
-            .enumerate()
-            .flat_map(|(rank, plan)| {
-                let candidates: Vec<Entity> = match victim {
-                    Some(v) => vec![v],
-                    None => partners.clone(),
-                };
-                candidates
-                    .into_iter()
-                    .filter(|p| !open.contains(&(Some(*p), plan.want.clone())))
-                    .filter(|p| reply_left || free.contains(p))
-                    .map(|p| {
-                        let fit = table.partner_score(ai_entity, p, &plan.give, &plan.want);
-                        let key = fit
-                            + 0.5 * (1.0 - rank as f32 / plan_count)
-                            + 0.5 * rng.random::<f32>();
-                        (key, plan.clone(), p)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, plan, p)| (plan, p));
-        let Some((plan, target)) = choice else {
-            if ai_cards.has_tradeable_calamity() {
-                info!("[TRADE_DIAG] {ai_name} has a calamity but no offer to make");
-            }
-            continue;
-        };
-
-        // Bigger deals to hide a calamity in, or to gamble a poor hand on.
-        let tradeable_cards = ai_cards.number_of_tradeable_cards();
-        let hidden = hidden_cards_to_trade(
-            holds_calamity,
-            ai_cards.total_stack_value(),
-            &personality.weights,
-        )
-        .min(tradeable_cards.saturating_sub(2))
-        .max(1);
-        // The hidden cards it would actually hand over (calamities first).
-        let delivered = ai_select_settlement_cards(ai_cards, &plan.give, hidden);
-        let lies = holds_calamity && rng.random::<f32>() < deceit(&personality.weights);
-        let claimed: HashMap<TradeCard, usize> = if lies {
-            // "...and more of the same": dress the calamity up as a set.
-            plan.give
-                .keys()
-                .next()
-                .map_or_default(|card| HashMap::from([(*card, hidden)]))
-        } else {
-            // Honest: name the hidden commodities, keep quiet about calamities.
-            delivered
+        let partners: Vec<Entity> = match victim {
+            Some(v) => vec![v],
+            None => traders
                 .iter()
-                .flatten()
-                .filter(|(card, _)| card.is_commodity())
-                .filter_map(|(card, n)| {
-                    let extra = n.saturating_sub(plan.give.get(card).copied().unwrap_or(0));
-                    (extra > 0).then_some((*card, extra))
-                })
-                .collect()
+                .map(|(p, _, _)| p)
+                .filter(|p| *p != ai_entity)
+                .collect(),
         };
 
-        let target_name = traders
-            .get(target)
-            .ok()
-            .map(|(_, name, _)| name.to_string());
+        // Every (deal, partner) pair, scored: asking for cards the partner
+        // is known to hold beats guessing, the talk adds fit, answering who
+        // wrote to us comes first, and among equals the richer deal wins.
+        // (score, deal, partner, asks only for cards the partner surely has)
+        let mut options: Vec<(f32, AiOfferPlan, Entity, bool)> = Vec::new();
+        for p in &partners {
+            let known = table.holds.get(p).map(|holds| {
+                plan_ai_offers_to(
+                    &ai_card_counts,
+                    holds,
+                    table.wants.get(p),
+                    AI_DUMP_PLANS,
+                    allowance,
+                )
+            });
+            // What they hold is known: ask for that, or nothing. Only a
+            // player who said nothing gets a guess.
+            let (plans, sure) = match known {
+                Some(plans) => (plans, KNOWN_HOLDINGS_BONUS),
+                None => (generic.clone(), 0.0),
+            };
+            let plan_count = plans.len().max(1) as f32;
+            for (rank, plan) in plans.into_iter().enumerate() {
+                let fit = table.partner_score(ai_entity, *p, &plan.give, &plan.want);
+                let answering = if free.contains(p) { 2.0 } else { 0.0 };
+                let key = sure
+                    + fit
+                    + answering
+                    + 0.5 * (1.0 - rank as f32 / plan_count)
+                    + 0.5 * rng.random::<f32>();
+                options.push((key, plan, *p, sure > 0.0));
+            }
+        }
+        options.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let mut offer =
-            OpenTradeOffer::new(ai_entity, ai_name.to_string(), Some(target), target_name);
-        offer.thread = table.want_talk.get(&target).copied();
-        offer.offering_guaranteed = plan.give;
-        offer.offering_hidden_count = hidden;
-        offer.offering_claimed = claimed;
-        offer.wanting_guaranteed = plan.want;
-        // Getting rid of a calamity: ask for no more than the rules require.
-        offer.wanting_hidden_count = if holds_calamity { 1 } else { hidden };
+        let mut reply_left = !replies.0.contains(&ai_entity);
+        let mut proposed_to: Vec<Entity> = Vec::new();
+        for (_, plan, target, sure) in options {
+            if proposed_to.len() >= AI_PROPOSALS_PER_ROUND {
+                break;
+            }
+            // A guess at what the partner holds is a long shot: only when
+            // nothing surer was proposed this round.
+            if !sure && !proposed_to.is_empty() {
+                continue;
+            }
+            let costs_reply = !free.contains(&target);
+            if proposed_to.contains(&target) || (costs_reply && !reply_left) {
+                continue;
+            }
 
-        if offer.is_valid() {
-            if !free.contains(&target) {
+            // Bigger deals to hide a calamity in, or to gamble a poor hand on.
+            let tradeable_cards = ai_cards.number_of_tradeable_cards();
+            let hidden = hidden_cards_to_trade(
+                holds_calamity,
+                ai_cards.total_stack_value(),
+                &personality.weights,
+            )
+            .min(tradeable_cards.saturating_sub(2))
+            .max(1);
+            // The hidden cards it would actually hand over (calamities first).
+            let delivered = ai_select_settlement_cards(ai_cards, &plan.give, hidden);
+            let lies = holds_calamity && rng.random::<f32>() < deceit(&personality.weights);
+            let claimed: HashMap<TradeCard, usize> = if lies {
+                // "...and more of the same": dress the calamity up as a set.
+                plan.give
+                    .keys()
+                    .next()
+                    .map_or_default(|card| HashMap::from([(*card, hidden)]))
+            } else {
+                // Honest: name the hidden commodities, keep quiet about calamities.
+                delivered
+                    .iter()
+                    .flatten()
+                    .filter(|(card, _)| card.is_commodity())
+                    .filter_map(|(card, n)| {
+                        let extra = n.saturating_sub(plan.give.get(card).copied().unwrap_or(0));
+                        (extra > 0).then_some((*card, extra))
+                    })
+                    .collect()
+            };
+
+            let target_name = traders
+                .get(target)
+                .ok()
+                .map(|(_, name, _)| name.to_string());
+
+            let mut offer =
+                OpenTradeOffer::new(ai_entity, ai_name.to_string(), Some(target), target_name);
+            offer.thread = table.want_talk.get(&target).copied();
+            offer.offering_guaranteed = plan.give;
+            offer.offering_hidden_count = hidden;
+            offer.offering_claimed = claimed;
+            offer.wanting_guaranteed = plan.want;
+            // Getting rid of a calamity: ask for no more than the rules require.
+            offer.wanting_hidden_count = if holds_calamity { 1 } else { hidden };
+
+            if !offer.is_valid() {
+                continue;
+            }
+            if costs_reply {
+                reply_left = false;
                 replies.0.insert(ai_entity);
             }
             if holds_calamity {
                 info!("[TRADE_DIAG] {ai_name} offers with a calamity, hidden={hidden}");
             }
-            commands.spawn(offer);
             debug!(
-                "{} created a trade offer (expects +{}, bluffing: {lies})",
-                ai_name, plan.gain
+                "{} proposes to {:?} (expects +{}, bluffing: {lies})",
+                ai_name, offer.target_name, plan.gain
             );
+            commands.spawn(offer);
+            proposed_to.push(target);
+        }
+        if proposed_to.is_empty() && holds_calamity {
+            info!("[TRADE_DIAG] {ai_name} has a calamity but no offer to make");
         }
     }
 }
@@ -2543,28 +2555,32 @@ pub fn ai_accept_trade_offers(
             .filter(|(_, o)| o.can_accept(ai_entity))
             .map(|(e, o)| {
                 let partner_trust = trust.map_or(DEFAULT_TRUST, |t| t.of(o.creator));
-                let verdict = acceptor_trade_gain(ai_cards, o, has_mining, partner_trust, aversion)
-                    .and_then(|(mut gain, dumps_calamity)| {
-                        // Our Treachery goes out with the hidden cards: a
-                        // creator with cities to take makes the deal worth more.
-                        if holds_treachery && o.wanting_hidden_count > 0 {
-                            let victim_cities = cities
-                                .get(o.creator)
-                                .map_or(0, PlayerCities::number_of_cities);
-                            gain += treachery_victim_value(
-                                victim_cities,
-                                most_cities,
-                                partner_trust,
-                                &personality.weights,
-                            );
-                        }
-                        let profitable = gain > margin;
-                        // Passing on a calamity is worth a small loss to the wary.
-                        let dump = dumps_calamity
-                            && accepts_calamity_offload(&personality.weights)
-                            && gain >= -4.0;
-                        (profitable || dump).then_some((gain, dumps_calamity))
-                    });
+                let raw = acceptor_trade_gain(ai_cards, o, has_mining, partner_trust, aversion);
+                debug!(
+                    "[TRADE_JUDGE] {ai_name} on {}'s (asks {:?}): {raw:?}, margin {margin:.1}",
+                    o.creator_name, o.wanting_guaranteed,
+                );
+                let verdict = raw.and_then(|(mut gain, dumps_calamity)| {
+                    // Our Treachery goes out with the hidden cards: a
+                    // creator with cities to take makes the deal worth more.
+                    if holds_treachery && o.wanting_hidden_count > 0 {
+                        let victim_cities = cities
+                            .get(o.creator)
+                            .map_or(0, PlayerCities::number_of_cities);
+                        gain += treachery_victim_value(
+                            victim_cities,
+                            most_cities,
+                            partner_trust,
+                            &personality.weights,
+                        );
+                    }
+                    let profitable = gain > margin;
+                    // Passing on a calamity is worth a small loss to the wary.
+                    let dump = dumps_calamity
+                        && accepts_calamity_offload(&personality.weights)
+                        && gain >= -4.0;
+                    (profitable || dump).then_some((gain, dumps_calamity))
+                });
                 (e, verdict)
             })
             .collect();

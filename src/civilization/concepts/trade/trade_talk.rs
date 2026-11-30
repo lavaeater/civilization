@@ -112,6 +112,10 @@ pub struct TableKnowledge {
     pub replied_to: HashMap<Entity, HashSet<Entity>>,
     /// speaker -> its live Want, to thread a proposal under
     pub want_talk: HashMap<Entity, Entity>,
+    /// Cards a player surely holds, at least this many: the named cards of
+    /// its proposals must be real (rule 28.3), its "I have" lines are taken
+    /// at their word for one.
+    pub holds: HashMap<Entity, HashMap<TradeCard, usize>>,
 }
 
 impl TableKnowledge {
@@ -127,7 +131,22 @@ impl TableKnowledge {
                         .extend(cards.iter().copied());
                     known.want_talk.insert(t.speaker, entity);
                 }
+                // An old statement to the table no longer counts.
+                TalkKind::Reply { .. } if t.to.is_none() && !t.live => {}
                 TalkKind::Reply { have, want } => {
+                    if t.to.is_none() {
+                        known.want_talk.insert(t.speaker, entity);
+                    }
+                    // "I have Ochre, Ochre and Hides": at least two Ochre.
+                    let mut said: HashMap<TradeCard, usize> = HashMap::default();
+                    for card in have {
+                        *said.entry(*card).or_insert(0) += 1;
+                    }
+                    let holds = known.holds.entry(t.speaker).or_default();
+                    for (card, n) in said {
+                        let held = holds.entry(card).or_insert(0);
+                        *held = (*held).max(n);
+                    }
                     known
                         .haves
                         .entry(t.speaker)
@@ -146,6 +165,31 @@ impl TableKnowledge {
             }
         }
         known
+    }
+
+    /// Adds what the live proposals show: their makers hold the named cards
+    /// they offer and want the ones they ask for.
+    pub fn with_offers<'a>(mut self, offers: impl IntoIterator<Item = &'a OpenTradeOffer>) -> Self {
+        for o in offers {
+            if o.withdrawn {
+                continue;
+            }
+            for (card, n) in &o.offering_guaranteed {
+                self.haves.entry(o.creator).or_default().insert(*card);
+                let held = self
+                    .holds
+                    .entry(o.creator)
+                    .or_default()
+                    .entry(*card)
+                    .or_insert(0);
+                *held = (*held).max(*n);
+            }
+            self.wants
+                .entry(o.creator)
+                .or_default()
+                .extend(o.wanting_guaranteed.keys().copied());
+        }
+        self
     }
 
     /// How well `partner` fits a deal where `me` gives `give` and asks for
@@ -371,6 +415,9 @@ use crate::stupid_ai::{IsHuman, Personality, offer_creation_chance};
 use bevy::prelude::{Commands, Local, Name, Query, With, Without, debug};
 use rand::RngExt;
 
+/// Cards an AI says it has when it tells the table what it is after.
+const AI_SPARE_CARDS_STATED: usize = 4;
+
 /// Talk kept on the table; older statements are swept away.
 const MAX_TALK: usize = 80;
 
@@ -460,29 +507,53 @@ pub fn ai_trade_talk(
         answered.clear();
     }
     let mut rng = rand::rng();
+    // Every live statement to the table: (line, speaker, name, wants).
     let live_wants: Vec<(Entity, Entity, String, Vec<TradeCard>)> = talk
         .iter()
+        .filter(|(_, t)| t.live && t.to.is_none() && traders.contains(t.speaker))
         .filter_map(|(e, t)| match &t.kind {
-            TalkKind::Want(cards) if t.live && traders.contains(t.speaker) => {
+            TalkKind::Want(cards) | TalkKind::Reply { want: cards, .. } => {
                 Some((e, t.speaker, t.speaker_name.clone(), cards.clone()))
             }
-            _ => None,
+            TalkKind::Decline(_) => None,
         })
         .collect();
 
     for (me, name, hand, personality) in &ai_players {
         let wants = cards_to_want(hand, 2);
-        let current = live_wants
+        // What it can spare: the cheapest of the cards it is not collecting.
+        let rest: HashMap<TradeCard, usize> = hand
+            .commodity_cards()
+            .into_iter()
+            .filter(|(c, n)| *n > 0 && !wants.contains(c))
+            .collect();
+        let mut spare: Vec<TradeCard> =
+            crate::civilization::concepts::trade::cheapest_cards_to_give(
+                &rest,
+                AI_SPARE_CARDS_STATED,
+            )
+            .into_iter()
+            .flat_map(|(card, n)| std::iter::repeat_n(card, n))
+            .collect();
+        spare.sort_by_key(|c| (c.value(), c.to_string()));
+        let statement = match (spare.is_empty(), wants.is_empty()) {
+            (true, true) => None,
+            (true, false) => Some(TalkKind::Want(wants.clone())),
+            (false, _) => Some(TalkKind::Reply {
+                have: spare,
+                want: wants.clone(),
+            }),
+        };
+        let current = talk
             .iter()
-            .filter(|(_, speaker, _, _)| *speaker == me)
-            .max_by_key(|(e, _, _, _)| talk.get(*e).map_or(0, |(_, t)| t.said_at));
-        if !wants.is_empty() && current.is_none_or(|(_, _, _, cards)| *cards != wants) {
-            debug!("{name} wants {wants:?}");
-            commands.spawn(TradeTalk::new(
-                me,
-                name.to_string(),
-                TalkKind::Want(wants.clone()),
-            ));
+            .filter(|(_, t)| t.speaker == me && t.live && t.to.is_none())
+            .max_by_key(|(_, t)| t.said_at)
+            .map(|(_, t)| &t.kind);
+        if let Some(kind) = statement
+            && current != Some(&kind)
+        {
+            debug!("{name} tells the table {kind:?}");
+            commands.spawn(TradeTalk::new(me, name.to_string(), kind));
         }
 
         if replies.0.contains(&me)
@@ -579,6 +650,29 @@ mod tests {
             hand.add_trade_cards(*card, *n);
         }
         hand
+    }
+
+    #[test]
+    fn what_was_said_and_proposed_tells_what_a_player_holds() {
+        let (b, c) = (e(2), e(3));
+        let said = TradeTalk::new(
+            b,
+            "B",
+            TalkKind::Reply {
+                have: vec![TradeCard::Ochre, TradeCard::Ochre, TradeCard::Hides],
+                want: vec![TradeCard::Iron],
+            },
+        );
+        let mut offer = OpenTradeOffer::new(c, "C", Some(b), Some("B".into()));
+        offer.offering_guaranteed = HashMap::from([(TradeCard::Salt, 2)]);
+        offer.wanting_guaranteed = HashMap::from([(TradeCard::Ochre, 2)]);
+        let known = TableKnowledge::from_talk([(e(10), &said)].into_iter()).with_offers([&offer]);
+        assert_eq!(
+            known.holds[&b],
+            HashMap::from([(TradeCard::Ochre, 2), (TradeCard::Hides, 1)])
+        );
+        assert_eq!(known.holds[&c], HashMap::from([(TradeCard::Salt, 2)]));
+        assert!(known.wants[&c].contains(&TradeCard::Ochre));
     }
 
     #[test]
