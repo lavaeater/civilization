@@ -20,7 +20,7 @@ use crate::civilization::concepts::trade::trade_resources::{
 };
 use crate::civilization::concepts::trade::trade_rounds::{
     DealPayment, HumanRound, LeavingTrade, MAX_TRADE_ROUNDS, REPLY_USED, RoundStep, RoundSubmitted,
-    TradeRounds, can_cover, incoming_senders, promised_elsewhere,
+    TradeRounds, WATCHED_ROUND_SECONDS, can_cover, incoming_senders, promised_elsewhere,
 };
 use crate::civilization::concepts::trade::trade_table_ui::{SayButton, TalkComposerModal};
 use crate::civilization::concepts::trade::trade_talk::RepliesUsed;
@@ -35,7 +35,7 @@ use crate::civilization::{
     TradePhaseUiRoot,
 };
 use crate::stupid_ai::{
-    DEFAULT_TRUST, HIDDEN_CALAMITY_COST, IsHuman, Personality, TradeTrust,
+    AgentControlled, DEFAULT_TRUST, HIDDEN_CALAMITY_COST, IsHuman, Personality, TradeTrust,
     accepts_calamity_offload, best_treachery_victim, calamity_dump_allowance, deceit,
     hidden_cards_to_trade, honesty_of_delivery, offer_creation_chance, stop_trading_round,
     trade_accept_margin, treachery_victim_value,
@@ -966,7 +966,9 @@ pub fn update_trade_countdown_display(
     mut end_label: Query<&mut Text, (With<EndRoundLabel>, Without<TradeCountdownText>)>,
     waiting: Query<&Name, (With<CanTrade>, Without<RoundSubmitted>)>,
     submitted: Query<(), With<RoundSubmitted>>,
+    watchers: Query<(), (With<IsHuman>, Without<AgentControlled>, Without<CanTrade>)>,
 ) {
+    let watching = !watchers.is_empty();
     let line = match rounds.step {
         RoundStep::Settling => format!(
             "Round {} of {MAX_TRADE_ROUNDS}: settling deals",
@@ -975,7 +977,12 @@ pub fn update_trade_countdown_display(
         RoundStep::Planning => {
             let mut names: Vec<String> = waiting.iter().map(ToString::to_string).collect();
             names.sort();
-            if names.is_empty() {
+            if watching && names.is_empty() {
+                format!(
+                    "Round {} of {MAX_TRADE_ROUNDS}: you are not trading, watching the table",
+                    rounds.round
+                )
+            } else if names.is_empty() {
                 format!("Round {} of {MAX_TRADE_ROUNDS}", rounds.round)
             } else {
                 format!(
@@ -994,7 +1001,9 @@ pub fn update_trade_countdown_display(
     let ended = trade_ui_state
         .human_player
         .is_some_and(|h| submitted.contains(h));
-    let label = if ended {
+    let label = if watching {
+        "Next round ▶"
+    } else if ended {
         "Round ended…"
     } else {
         "End round ▶"
@@ -1014,8 +1023,9 @@ pub fn handle_end_round_button(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     trade_phase_state: Res<TradePhaseState>,
     trade_ui_state: Res<TradeUiState>,
-    rounds: Res<TradeRounds>,
+    mut rounds: ResMut<TradeRounds>,
     traders: Query<(), With<CanTrade>>,
+    watchers: Query<(), (With<IsHuman>, Without<AgentControlled>, Without<CanTrade>)>,
     mut commands: Commands,
 ) {
     let pressed = activated.read().any(|a| buttons.contains(a.0));
@@ -1030,6 +1040,9 @@ pub fn handle_end_round_button(
         && traders.contains(human)
     {
         commands.entity(human).insert(RoundSubmitted);
+    } else if !watchers.is_empty() {
+        // Watching only: skip the wait for the rest of this round.
+        rounds.seconds = WATCHED_ROUND_SECONDS;
     }
 }
 
@@ -1118,12 +1131,10 @@ pub fn update_human_done_ui(
     // The palette system owns BackgroundColor on these buttons, so grey them out
     // through their palettes.
     mut done_btn_query: Query<(&mut InteractionPalette, &Children), With<DoneTradingButton>>,
+    // The round button stays live: a human who is done can still skip ahead.
     mut create_btn_query: Query<
         &mut InteractionPalette,
-        (
-            Or<(With<CreateOfferButton>, With<EndRoundButton>)>,
-            Without<DoneTradingButton>,
-        ),
+        (With<CreateOfferButton>, Without<DoneTradingButton>),
     >,
     mut text_query: Query<&mut Text>,
 ) {

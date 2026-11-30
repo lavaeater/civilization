@@ -20,6 +20,9 @@ pub const QUIET_ROUNDS_TO_END: u32 = 2;
 /// Real seconds a round waits on players controlled from outside the window
 /// (agent API, network seats) before it ends without them.
 pub const REMOTE_ROUND_SECONDS: f32 = 120.0;
+/// Real seconds a round lasts at least while a human at the window watches
+/// without trading (too few cards, or done), so they can follow the table.
+pub const WATCHED_ROUND_SECONDS: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RoundStep {
@@ -446,6 +449,7 @@ pub fn resolve_trade_round(
     time: Res<Time>,
     mut rounds: ResMut<TradeRounds>,
     traders: Query<(Entity, Has<RoundSubmitted>, Has<AgentControlled>), With<CanTrade>>,
+    watchers: Query<(), (With<IsHuman>, Without<AgentControlled>, Without<CanTrade>)>,
     leaving: Query<Entity, With<LeavingTrade>>,
     submitted: Query<Entity, With<RoundSubmitted>>,
     hands: Query<&PlayerTradeCards>,
@@ -461,7 +465,8 @@ pub fn resolve_trade_round(
     let ready = traders
         .iter()
         .all(|(_, done, remote)| done || (remote && timed_out));
-    if !ready {
+    let watched = !watchers.is_empty() && rounds.seconds < WATCHED_ROUND_SECONDS;
+    if !ready || watched {
         return;
     }
     let round = rounds.round;
@@ -769,6 +774,24 @@ mod tests {
             app.update();
             app.update();
             app.world_mut().resource_mut::<TradeRounds>().ai_planned = true;
+        }
+
+        #[test]
+        fn a_human_who_only_watches_gets_time_to_read_each_round() {
+            let mut app = app();
+            for cards in [TradeCard::Salt, TradeCard::Ochre] {
+                app.world_mut().spawn((CanTrade, hand(&[(cards, 3)])));
+            }
+            app.world_mut().spawn(IsHuman);
+            end_round(&mut app);
+            assert_eq!(
+                app.world().resource::<TradeRounds>().round,
+                1,
+                "the AIs are done, the watcher is still reading"
+            );
+            app.world_mut().resource_mut::<TradeRounds>().seconds = WATCHED_ROUND_SECONDS;
+            end_round(&mut app);
+            assert_eq!(app.world().resource::<TradeRounds>().round, 2);
         }
 
         #[test]
