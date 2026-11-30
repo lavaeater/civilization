@@ -204,6 +204,10 @@ pub struct SubmitAcceptTradeOffer(pub NetOfferId);
 #[derive(Message)]
 pub struct SubmitSettleTradeOffer(pub SettleTradeOffer);
 
+/// Written by the trade panel's "End round" button.
+#[derive(Message)]
+pub struct SubmitEndTradeRound;
+
 /// The full set of commodity (non-calamity) trade cards, in a fixed order —
 /// there's no `TradeCard::ALL` in the protocol crate, and the propose-offer
 /// UI cycles through this list rather than needing a full picker widget.
@@ -279,6 +283,7 @@ impl Plugin for NetworkClientPlugin {
             .add_message::<SubmitNetMove>()
             .add_message::<SubmitProposeTradeOffer>()
             .add_message::<SubmitAcceptTradeOffer>()
+            .add_message::<SubmitEndTradeRound>()
             .add_message::<SubmitSettleTradeOffer>()
             .init_resource::<UsedTokenAuth>()
             .init_resource::<NetMapState>()
@@ -961,11 +966,19 @@ fn forward_trade_actions(
     mut propose: MessageReader<SubmitProposeTradeOffer>,
     mut accept: MessageReader<SubmitAcceptTradeOffer>,
     mut settle: MessageReader<SubmitSettleTradeOffer>,
+    mut end_round: MessageReader<SubmitEndTradeRound>,
     mut propose_senders: Query<&mut MessageSender<ProposeTradeOffer>>,
     mut accept_senders: Query<&mut MessageSender<AcceptTradeOffer>>,
     mut settle_senders: Query<&mut MessageSender<SettleTradeOffer>>,
+    mut end_round_senders: Query<&mut MessageSender<EndTradeRound>>,
     mut net: ResMut<NetGame>,
 ) {
+    for _ in end_round.read() {
+        for mut sender in &mut end_round_senders {
+            sender.send::<ControlChannel>(EndTradeRound);
+        }
+        net.touch();
+    }
     for SubmitProposeTradeOffer(offer) in propose.read() {
         for mut sender in &mut propose_senders {
             sender.send::<ControlChannel>(offer.clone());
@@ -1152,6 +1165,19 @@ fn rebuild_online_ui(
     if matches!(net.phase, Some(NetPhase::Trade)) {
         let my_faction = net.seated_as.as_ref().map(|(_, f)| *f);
 
+        ui.add_text_child(
+            "Trade goes in rounds: accepts bind when everyone has ended the round.",
+            Some(TextStyle::size(14.0)),
+        );
+        ui.add_button_observe(
+            "End round",
+            |btn| {
+                btn.size(px(140.0), px(28.0));
+            },
+            |_: On<bevy::ui_widgets::Activate>, mut writer: MessageWriter<SubmitEndTradeRound>| {
+                writer.write(SubmitEndTradeRound);
+            },
+        );
         ui.add_text_child("Trade offers:", Some(TextStyle::size(20.0)));
         if net.trade_offers.is_empty() {
             ui.add_text_child("(none yet)", Some(TextStyle::size(14.0)));

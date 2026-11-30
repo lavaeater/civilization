@@ -1,7 +1,8 @@
 # Dialog-based trade
 
 Status: steps 1 (rules, data, AI adapter), 2 and 2b (human screen, inbox)
-built on branch `trade-dialog`; steps 3–4 to do. Replaces the "open offer anyone can accept"
+built on branch `trade-dialog`; step 5 (trade in rounds, below) replaces the
+clock that drove steps 1–2b. Replaces the "open offer anyone can accept"
 model in `concepts/trade` with a table conversation that works like trading
 around a real board.
 
@@ -134,3 +135,53 @@ nine AIs still produce a readable feed.
    self-play pass-on rate and trade value with today.
 4. **Later**: multiplayer — messages are moves, so they fit the move-based
    protocol in `docs/multiplayer.md`.
+
+## Step 5: trade in rounds
+
+Play-test: even with the inbox, the clock made trading a matter of reaction
+time. Trade now goes in rounds, tit for tat.
+
+### A round
+
+Everyone acts at the same time; what anyone does in a round is seen by the
+others when the next round opens. In a round a player may:
+
+1. **Keep or change their statement to the table**: "I have…", "I want…", or
+   "I have…, I want…". It stays on the table until they say another.
+2. **Answer everything aimed at them** (free): Accept, Counter or Dismiss each
+   proposal made to them; reply to or propose on each thing said to them.
+3. **Reply to ONE thing on the table**: one statement, one conversation or
+   one proposal between others (outbid). A talk line or a proposal to anyone
+   who did not send them something this round costs that reply.
+
+A round resolves when every player still trading has ended it. AIs plan at
+once when a round opens; the human takes as long as they like. With no
+human at the table the rounds run back to back.
+
+### Proposals and accepts
+
+- A proposal stands for one round: its addressee answers it in the round
+  after it was made, or it lapses. Not answering is dismissing.
+- A player may accept several proposals at once if their hand covers them
+  together (the named cards and the card count of all of them added up).
+  The dialog only lets them tick what they can pay.
+- At the end of a round all accepts are weighed together. A deal whose two
+  sides can pay goes through. When the maker of proposals can't pay for all
+  that were accepted, those deals go back to the maker, who chooses next
+  round which to confirm (or counters); unconfirmed ones lapse. Deals a
+  player accepted themselves come before deals others accepted of theirs.
+- Bound deals settle between rounds (hidden cards are chosen then), and all
+  cards change hands together before the next round opens.
+
+### Ending
+
+Trade ends when every player has said Done, after two rounds in a row with
+no new proposal and no deal, or after `MAX_TRADE_ROUNDS` rounds.
+
+### What went
+
+The countdown, the human reading pace, the hold on proposals to a human,
+the AI talk and proposal budgets, and the "stay at the table" timers.
+Players controlled from outside the window (agent API, network seats) end
+a round with an explicit call; their rounds time out after a while so a
+lost connection can't stall the table.

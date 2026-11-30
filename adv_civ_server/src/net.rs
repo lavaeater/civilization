@@ -43,6 +43,7 @@ impl Plugin for NetBridgePlugin {
                 receive_propose_trade_offers,
                 receive_accept_trade_offers,
                 receive_settle_trade_offers,
+                receive_end_trade_rounds,
                 broadcast_trade_offers,
             ),
         );
@@ -407,9 +408,11 @@ fn receive_moves(
                         .write(EliminateCity::new(player, elim.city, elim.area, false));
                 }
                 GameMove::Trade(TradeMove::StopTrading) => {
-                    // Leaving the table: the trade gate ends the phase once
-                    // no player still has CanTrade.
-                    commands.entity(player).remove::<CanTrade>();
+                    // Leaving the table when this trade round ends; the trade
+                    // gate ends the phase once no player still has CanTrade.
+                    commands
+                        .entity(player)
+                        .insert((LeavingTrade, RoundSubmitted));
                 }
                 GameMove::Trade(_) => {
                     // Interactive trading (propose/accept/settle) is the
@@ -578,6 +581,7 @@ fn sync_joined_clients(
     hands: Query<&PlayerTradeCards>,
     available: Query<&AvailableMoves>,
     open_offers: Query<(Entity, &OpenTradeOffer)>,
+    rounds: Option<Res<TradeRounds>>,
     mut sender: ServerMultiMessageSender,
     server: Single<&Endpoint, With<Server>>,
 ) -> Result {
@@ -586,7 +590,8 @@ fn sync_joined_clients(
     }
     let server = server.into_inner();
     let board = compose_board_view(&areas, &players, &factions);
-    let trade_offers = compose_trade_offers_view(&open_offers, &seats);
+    let trade_offers =
+        compose_trade_offers_view(&open_offers, &seats, rounds.as_ref().map_or(0, |r| r.round));
 
     for peer in needs_sync.0.drain(..) {
         let target = NetworkTarget::Single(peer);
@@ -744,7 +749,6 @@ fn receive_propose_trade_offers(
 fn receive_accept_trade_offers(
     mut receivers: Query<(Entity, &mut MessageReceiver<AcceptTradeOffer>), With<ClientOf>>,
     seats: Res<Seats>,
-    names: Query<&Name, With<Player>>,
     mut offers: Query<&mut OpenTradeOffer>,
 ) {
     for (client_entity, mut receiver) in receivers.iter_mut() {
@@ -760,17 +764,34 @@ fn receive_accept_trade_offers(
                 warn!("{} tried to accept a nonexistent trade offer", seat.faction);
                 continue;
             };
-            let player_name = names
-                .get(player)
-                .map_or_else(|_| seat.faction.to_string(), ToString::to_string);
-            if offer.accept(player, player_name) {
-                info!("{} accepted a trade offer", seat.faction);
+            // Binds when the trade round ends.
+            if offer.request_accept(player) {
+                info!("{} accepts a trade offer this round", seat.faction);
             } else {
                 warn!(
                     "{} could not accept that trade offer (own offer, already \
                      accepted/withdrawn, or not the target)",
                     seat.faction
                 );
+            }
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn receive_end_trade_rounds(
+    mut receivers: Query<(Entity, &mut MessageReceiver<EndTradeRound>), With<ClientOf>>,
+    seats: Res<Seats>,
+    traders: Query<(), With<CanTrade>>,
+    mut commands: Commands,
+) {
+    for (client_entity, mut receiver) in receivers.iter_mut() {
+        for _ in receiver.receive() {
+            let Some(player) = seats.by_client(client_entity).and_then(|s| s.player) else {
+                continue;
+            };
+            if traders.contains(player) {
+                commands.entity(player).insert(RoundSubmitted);
             }
         }
     }
@@ -843,11 +864,13 @@ fn to_net_trade_offer(
 fn compose_trade_offers_view(
     all_offers: &Query<(Entity, &OpenTradeOffer)>,
     seats: &Seats,
+    round: u32,
 ) -> TradeOffersView {
     TradeOffersView {
         offers: all_offers
             .iter()
-            .filter(|(_, o)| !o.withdrawn)
+            // Made this round: the table sees it when the next one opens.
+            .filter(|(_, o)| !o.withdrawn && o.round < round)
             .filter_map(|(e, o)| to_net_trade_offer(e, o, seats))
             .collect(),
     }
@@ -860,15 +883,20 @@ fn broadcast_trade_offers(
     mut removed: RemovedComponents<OpenTradeOffer>,
     all_offers: Query<(Entity, &OpenTradeOffer)>,
     seats: Res<Seats>,
+    rounds: Option<Res<TradeRounds>>,
     mut sender: ServerMultiMessageSender,
     server: Single<&Endpoint, With<Server>>,
 ) -> Result {
     let any_removed = !removed.is_empty();
     removed.clear();
-    if (changed.is_empty() && !any_removed) || seats.0.iter().all(|s| s.client.is_none()) {
+    let new_round = rounds.as_ref().is_some_and(|r| r.is_changed());
+    if (changed.is_empty() && !any_removed && !new_round)
+        || seats.0.iter().all(|s| s.client.is_none())
+    {
         return Ok(());
     }
-    let view = compose_trade_offers_view(&all_offers, &seats);
+    let view =
+        compose_trade_offers_view(&all_offers, &seats, rounds.as_ref().map_or(0, |r| r.round));
     sender.send::<_, ControlChannel>(&view, server.into_inner(), &NetworkTarget::All)?;
     Ok(())
 }

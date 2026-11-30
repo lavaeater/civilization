@@ -175,12 +175,17 @@ pub struct ProposeTradeOffer {
     pub target: Option<GameFaction>,
 }
 
-/// Accept an open offer (rule 28.1's "open negotiation" — any eligible
-/// player, not just an explicit target, may accept an untargeted offer).
+/// Accept a proposal made to you, or keep a deal of yours that came back to
+/// you. It binds when the trade round ends.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AcceptTradeOffer {
     pub offer: NetOfferId,
 }
+
+/// Done with this trade round: what you did goes to the table once every
+/// trader has ended theirs (docs/trade-dialog-design.md, step 5).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct EndTradeRound;
 
 /// Commit the real cards for your side of an accepted offer (the hidden
 /// slots may be anything, honest bluff included — rule 28.3).

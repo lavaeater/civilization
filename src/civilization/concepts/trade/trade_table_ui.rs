@@ -12,9 +12,7 @@ use crate::civilization::concepts::trade::trade_resources::{
 use crate::civilization::concepts::trade::trade_systems::{
     ACCEPT_OFFER_PALETTE, CREATE_OFFER_PALETTE, DONE_TRADING_PALETTE, commodity_color, ink_on,
 };
-use crate::civilization::concepts::trade::trade_talk::{
-    ProposalDraft, TalkDraft, TalkKind, TradeTalk,
-};
+use crate::civilization::concepts::trade::trade_talk::{ProposalDraft, TalkDraft, TradeTalk};
 use crate::civilization::ui::{ButtonActivated, game_button};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
@@ -410,7 +408,7 @@ pub fn handle_talk_composer_buttons(
     mut trade_phase_state: ResMut<TradePhaseState>,
     trade_ui_state: Res<TradeUiState>,
     names: Query<&Name>,
-    mut talk: Query<&mut TradeTalk>,
+    human_round: Res<crate::civilization::concepts::trade::HumanRound>,
 ) {
     for button in activated.read().map(|a| a.0) {
         if let Ok(toggle) = toggles.get(button) {
@@ -425,20 +423,15 @@ pub fn handle_talk_composer_buttons(
             let (Some(human), Some(kind)) = (trade_ui_state.human_player, talk_draft.kind()) else {
                 continue;
             };
-            if matches!(kind, TalkKind::Want(_)) {
-                // A new wish replaces the old one.
-                for mut t in &mut talk {
-                    if t.speaker == human && matches!(t.kind, TalkKind::Want(_)) {
-                        t.live = false;
-                    }
-                }
+            if human_round.blocks(talk_draft.to.as_ref().map(|(to, _)| *to)) {
+                continue;
             }
+            // Said to the table it is the new statement; it replaces the old
+            // one when the round ends.
             let name = names
                 .get(human)
                 .map_or_else(|_| "You".to_string(), ToString::to_string);
-            let mut line = TradeTalk::new(human, name, kind)
-                .in_thread(talk_draft.thread)
-                .at(trade_phase_state.countdown_seconds);
+            let mut line = TradeTalk::new(human, name, kind).in_thread(talk_draft.thread);
             if let Some((to, to_name)) = talk_draft.to.clone() {
                 line = line.to(to, to_name);
             }

@@ -11,14 +11,18 @@ use crate::civilization::concepts::trade::trade_functions::{
     cheapest_cards_to_give, describe_outcome, plan_ai_dump_offers, plan_ai_offers,
 };
 use crate::civilization::concepts::trade::trade_inbox::{
-    InboxCardContainer, InboxCounterText, MyDealsContainer, TableLogContainer, TableLogToggle,
-    TableTickerText, TradeInbox,
+    InboxCardContainer, InboxCounterText, MyDealsContainer, OnTheTableContainer, OnTheTableTitle,
+    TableLogContainer, TableLogToggle, TableTickerText, TradeInbox,
 };
 use crate::civilization::concepts::trade::trade_resources::{
-    CreateOfferState, HUMAN_HOLD_SECONDS, HUMAN_TABLE_PACE, TradeCountdown, TradePhaseState,
-    TradeUiState,
+    CreateOfferState, TradeCountdown, TradePhaseState, TradeUiState,
+};
+use crate::civilization::concepts::trade::trade_rounds::{
+    DealPayment, HumanRound, LeavingTrade, MAX_TRADE_ROUNDS, REPLY_USED, RoundStep, RoundSubmitted,
+    TradeRounds, can_cover, incoming_senders, promised_elsewhere,
 };
 use crate::civilization::concepts::trade::trade_table_ui::{SayButton, TalkComposerModal};
+use crate::civilization::concepts::trade::trade_talk::RepliesUsed;
 use crate::civilization::concepts::trade::trade_talk::{TableKnowledge, TalkKind, TradeTalk};
 use crate::civilization::game_moves::RecalculatePlayerMoves;
 use crate::civilization::game_moves::{
@@ -32,14 +36,13 @@ use crate::civilization::{
 use crate::stupid_ai::{
     DEFAULT_TRUST, HIDDEN_CALAMITY_COST, IsHuman, Personality, TradeTrust,
     accepts_calamity_offload, best_treachery_victim, calamity_dump_allowance, deceit,
-    hidden_cards_to_trade, honesty_of_delivery, offer_creation_chance, stop_trading_threshold,
+    hidden_cards_to_trade, honesty_of_delivery, offer_creation_chance, stop_trading_round,
     trade_accept_margin, treachery_victim_value,
 };
-use bevy::platform::collections::{HashMap, HashSet};
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use lava_ui_builder::{InteractionPalette, LavaTheme};
 use rand::RngExt;
-use rand::seq::SliceRandom;
 
 pub fn check_trade_gate(
     players_can_trade: Query<(Entity, &CanTrade)>,
@@ -108,7 +111,11 @@ pub fn setup_trade(
     _ui_theme: Res<LavaTheme>,
     mut trade_ui_state: ResMut<TradeUiState>,
     mut next_state: ResMut<NextState<GameActivity>>,
+    mut rounds: ResMut<TradeRounds>,
+    mut replies: ResMut<RepliesUsed>,
 ) {
+    rounds.start();
+    replies.0.clear();
     let mut players_that_can_trade_count: usize = 0;
     for (trade_cards, player, is_human, name) in trading_players_query.iter() {
         if trade_cards.has_tradeable_calamity() {
@@ -448,8 +455,6 @@ pub fn setup_trade_phase_ui(
     mut inbox: ResMut<TradeInbox>,
 ) {
     inbox.reset();
-    trade_phase_state.countdown_seconds = 90.0; // 90 seconds
-    trade_phase_state.last_new_offer_at = 90.0;
     trade_phase_state.human_done = false;
     trade_phase_state.create_offer_modal_open = false;
     trade_phase_state.settlement_modal_open = false;
@@ -506,10 +511,10 @@ pub fn setup_trade_phase_ui(
                         TextColor(Color::srgb(0.9, 0.8, 0.3)),
                     ));
 
-                    // Countdown timer
+                    // Which round, and who it waits for.
                     header.spawn((
                         TradeCountdownText,
-                        Text::new("5:00"),
+                        Text::new("Round 1"),
                         TextFont {
                             font_size: FontSize::Px(24.0),
                             ..Default::default()
@@ -567,6 +572,29 @@ pub fn setup_trade_phase_ui(
                         ))
                         .with_child((
                             Text::new("💬 Say…"),
+                            TextFont {
+                                font_size: FontSize::Px(16.0),
+                                ..Default::default()
+                            },
+                            TextColor(Color::WHITE),
+                        ));
+
+                    // End this round: what you did goes to the table.
+                    buttons
+                        .spawn((
+                            game_button(),
+                            EndRoundButton,
+                            Node {
+                                padding: UiRect::axes(Val::Px(20.0), Val::Px(12.0)),
+                                justify_content: JustifyContent::Center,
+                                ..Default::default()
+                            },
+                            BackgroundColor(ACCEPT_OFFER_PALETTE.none),
+                            ACCEPT_OFFER_PALETTE,
+                        ))
+                        .with_child((
+                            EndRoundLabel,
+                            Text::new("End round ▶"),
                             TextFont {
                                 font_size: FontSize::Px(16.0),
                                 ..Default::default()
@@ -721,6 +749,27 @@ pub fn setup_trade_phase_ui(
                             ..Default::default()
                         },
                         BackgroundColor(Color::srgba(0.12, 0.14, 0.2, 0.7)),
+                    ));
+                    inbox.spawn((
+                        OnTheTableTitle,
+                        Text::new("On the table"),
+                        TextFont {
+                            font_size: FontSize::Px(13.0),
+                            ..Default::default()
+                        },
+                        TextColor(Color::srgb(0.7, 0.7, 0.7)),
+                    ));
+                    inbox.spawn((
+                        OnTheTableContainer,
+                        Node {
+                            width: Val::Percent(100.0),
+                            flex_shrink: 0.0,
+                            flex_direction: FlexDirection::Column,
+                            padding: UiRect::all(Val::Px(6.0)),
+                            margin: UiRect::bottom(Val::Px(8.0)),
+                            ..Default::default()
+                        },
+                        BackgroundColor(Color::srgba(0.14, 0.12, 0.18, 0.7)),
                     ));
                     inbox
                         .spawn(Node {
@@ -910,54 +959,76 @@ pub fn cleanup_trade_phase_ui(
 
 /// Update the countdown timer display and end trade when timer expires
 pub fn update_trade_countdown_display(
-    time: Res<Time>,
-    mut trade_phase_state: ResMut<TradePhaseState>,
-    mut countdown_text: Query<&mut Text, With<TradeCountdownText>>,
-    can_trade_query: Query<Entity, With<CanTrade>>,
-    humans: Query<Has<CanTrade>, With<IsHuman>>,
+    rounds: Res<TradeRounds>,
+    trade_ui_state: Res<TradeUiState>,
+    mut round_text: Query<&mut Text, (With<TradeCountdownText>, Without<EndRoundLabel>)>,
+    mut end_label: Query<&mut Text, (With<EndRoundLabel>, Without<TradeCountdownText>)>,
+    waiting: Query<&Name, (With<CanTrade>, Without<RoundSubmitted>)>,
+    submitted: Query<(), With<RoundSubmitted>>,
+) {
+    let line = match rounds.step {
+        RoundStep::Settling => format!(
+            "Round {} of {MAX_TRADE_ROUNDS}: settling deals",
+            rounds.round
+        ),
+        RoundStep::Planning => {
+            let mut names: Vec<String> = waiting.iter().map(ToString::to_string).collect();
+            names.sort();
+            if names.is_empty() {
+                format!("Round {} of {MAX_TRADE_ROUNDS}", rounds.round)
+            } else {
+                format!(
+                    "Round {} of {MAX_TRADE_ROUNDS}: waiting for {}",
+                    rounds.round,
+                    names.join(", ")
+                )
+            }
+        }
+    };
+    for mut text in &mut round_text {
+        if text.0 != line {
+            text.0.clone_from(&line);
+        }
+    }
+    let ended = trade_ui_state
+        .human_player
+        .is_some_and(|h| submitted.contains(h));
+    let label = if ended {
+        "Round ended…"
+    } else {
+        "End round ▶"
+    };
+    for mut text in &mut end_label {
+        if text.0 != label {
+            text.0 = label.to_string();
+        }
+    }
+}
+
+/// Ends the human's round: what they did goes to the table when everyone
+/// has ended theirs.
+pub fn handle_end_round_button(
+    mut activated: MessageReader<ButtonActivated>,
+    buttons: Query<(), With<EndRoundButton>>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    trade_phase_state: Res<TradePhaseState>,
+    trade_ui_state: Res<TradeUiState>,
+    rounds: Res<TradeRounds>,
+    traders: Query<(), With<CanTrade>>,
     mut commands: Commands,
 ) {
-    // A lone human composing or settling a deal stops the clock; with
-    // several humans at the table that needs an agreed rule, so it runs on.
-    let paused = humans.iter().len() == 1
-        && (trade_phase_state.create_offer_modal_open
-            || trade_phase_state.settlement_modal_open
-            || trade_phase_state.talk_modal_open);
-    // A human still trading slows the whole table down to reading speed.
-    trade_phase_state.pace = if humans.iter().any(|trading| trading) {
-        HUMAN_TABLE_PACE
-    } else {
-        1.0
-    };
-    trade_phase_state.table_delta = if paused {
-        0.0
-    } else {
-        time.delta_secs() / trade_phase_state.pace()
-    };
-    trade_phase_state.countdown_seconds -= trade_phase_state.table_delta;
-    if trade_phase_state.countdown_seconds < 0.0 {
-        trade_phase_state.countdown_seconds = 0.0;
+    let pressed = activated.read().any(|a| buttons.contains(a.0));
+    let dialog_open = trade_phase_state.create_offer_modal_open
+        || trade_phase_state.talk_modal_open
+        || trade_phase_state.settlement_modal_open;
+    let key = !dialog_open && keys.is_some_and(|k| k.just_pressed(KeyCode::Space));
+    if !(pressed || key) || rounds.step != RoundStep::Planning {
+        return;
     }
-
-    // Shown in real seconds left at the current pace.
-    let shown = trade_phase_state.countdown_seconds * trade_phase_state.pace();
-    let minutes = (shown / 60.0) as u32;
-    let seconds = (shown % 60.0) as u32;
-
-    for mut text in &mut countdown_text {
-        **text = if paused {
-            format!("{minutes}:{seconds:02} (paused)")
-        } else {
-            format!("{minutes}:{seconds:02}")
-        };
-    }
-
-    // End trading for all players when countdown expires
-    if trade_phase_state.countdown_seconds <= 0.0 {
-        debug!("Trade countdown expired — removing CanTrade from all remaining players");
-        for entity in can_trade_query.iter() {
-            commands.entity(entity).remove::<CanTrade>();
-        }
+    if let Some(human) = trade_ui_state.human_player
+        && traders.contains(human)
+    {
+        commands.entity(human).insert(RoundSubmitted);
     }
 }
 
@@ -1014,9 +1085,12 @@ pub fn handle_done_trading_button(
     if activated.read().any(|a| buttons.contains(a.0)) {
         trade_phase_state.human_done = true;
 
-        // Remove CanTrade from human player to signal they're done
+        // Leaves the table when this round ends; deals already accepted
+        // this round still count.
         if let Some(human) = trade_ui_state.human_player {
-            commands.entity(human).remove::<CanTrade>();
+            commands
+                .entity(human)
+                .insert((LeavingTrade, RoundSubmitted));
         }
         debug!("Human player finished trading");
     }
@@ -1045,7 +1119,10 @@ pub fn update_human_done_ui(
     mut done_btn_query: Query<(&mut InteractionPalette, &Children), With<DoneTradingButton>>,
     mut create_btn_query: Query<
         &mut InteractionPalette,
-        (With<CreateOfferButton>, Without<DoneTradingButton>),
+        (
+            Or<(With<CreateOfferButton>, With<EndRoundButton>)>,
+            Without<DoneTradingButton>,
+        ),
     >,
     mut text_query: Query<&mut Text>,
 ) {
@@ -1070,6 +1147,14 @@ pub fn update_human_done_ui(
         *palette = grayed.clone();
     }
 }
+
+/// Ends the human's round.
+#[derive(Component, Default)]
+pub struct EndRoundButton;
+
+/// The End round button's text.
+#[derive(Component, Default)]
+pub struct EndRoundLabel;
 
 /// Marker for the close button on the create offer modal
 #[derive(Component, Default)]
@@ -1134,62 +1219,74 @@ pub fn despawn_create_offer_modal(
     }
 }
 
-/// Handle clicking the Accept button on an offer
+/// Accept (or, pressed again, take back) a proposal made to the human, or
+/// confirm a deal that came back to them. It binds when the round ends, and
+/// only together with what else they said yes to if their hand covers it all.
 pub fn handle_accept_offer_button(
     mut activated: MessageReader<ButtonActivated>,
     buttons: Query<&AcceptOfferButton>,
-    mut offers_query: Query<&mut OpenTradeOffer>,
+    mut offers_query: Query<(Entity, &mut OpenTradeOffer)>,
     trade_ui_state: Res<TradeUiState>,
-    player_names: Query<&Name>,
     player_cards_query: Query<&PlayerTradeCards>,
 ) {
+    let Some(human) = trade_ui_state.human_player else {
+        return;
+    };
     for accept_btn in activated.read().filter_map(|a| buttons.get(a.0).ok()) {
-        if let Some(human) = trade_ui_state.human_player
-            && let Ok(mut offer) = offers_query.get_mut(accept_btn.offer)
-            && offer.can_accept(human)
-        {
-            // Validate that human can fulfill the trade requirements
-            if let Ok(player_cards) = player_cards_query.get(human) {
-                let player_commodities: HashMap<TradeCard, usize> =
-                    player_cards.commodity_cards().into_iter().collect();
-
-                // Check if player has the required guaranteed cards
-                let mut can_fulfill = true;
-                for (card, count) in &offer.wanting_guaranteed {
-                    let player_has = player_commodities.get(card).copied().unwrap_or(0);
-                    if player_has < *count {
-                        can_fulfill = false;
-                        debug!(
-                            "Cannot accept: need {} {:?} but only have {}",
-                            count, card, player_has
-                        );
-                        break;
-                    }
-                }
-
-                // Check total card count
-                let total_needed =
-                    offer.wanting_guaranteed.values().sum::<usize>() + offer.wanting_hidden_count;
-                let total_have = player_cards.number_of_trade_cards();
-                if total_have < total_needed {
-                    can_fulfill = false;
-                    debug!(
-                        "Cannot accept: need {} total cards but only have {}",
-                        total_needed, total_have
-                    );
-                }
-
-                if can_fulfill {
-                    let human_name = player_names
-                        .get(human)
-                        .map_or_else(|_| "Human".to_string(), std::string::ToString::to_string);
-                    offer.accept(human, human_name);
-                    debug!("Human accepted offer from {}", offer.creator_name);
-                } else {
-                    debug!("Human cannot fulfill trade requirements");
-                }
+        let Ok((_, offer)) = offers_query.get(accept_btn.offer) else {
+            continue;
+        };
+        if offer.accept_requested {
+            if let Ok((_, mut offer)) = offers_query.get_mut(accept_btn.offer) {
+                offer.accept_requested = false;
             }
+            continue;
         }
+        let Ok(hand) = player_cards_query.get(human) else {
+            continue;
+        };
+        if why_cannot_accept_now(hand, human, accept_btn.offer, &offers_query).is_some() {
+            debug!("Human cannot pay for this deal alongside the others");
+            continue;
+        }
+        if let Ok((_, mut offer)) = offers_query.get_mut(accept_btn.offer)
+            && offer.request_accept(human)
+        {
+            debug!(
+                "Human accepts the offer from {} this round",
+                offer.creator_name
+            );
+        }
+    }
+}
+
+/// Why `player` can't say yes to `offer` on top of what it already promised,
+/// or `None` when it can.
+pub(crate) fn why_cannot_accept_now<'a>(
+    hand: &PlayerTradeCards,
+    player: Entity,
+    offer_entity: Entity,
+    offers: impl IntoIterator<Item = (Entity, &'a OpenTradeOffer)> + Copy,
+) -> Option<String> {
+    let offer = offers.into_iter().find(|(e, _)| *e == offer_entity)?.1;
+    let side = if offer.creator == player {
+        DealPayment::creator_side(offer)
+    } else {
+        DealPayment::acceptor_side(offer)
+    };
+    if let Some(reason) =
+        crate::civilization::concepts::trade::trade_inbox::why_cannot_pay(hand, &side)
+    {
+        return Some(reason);
+    }
+    let promised = promised_elsewhere(player, Some(offer_entity), offers);
+    if promised.is_empty() || can_cover(hand, promised.iter().chain([&side])) {
+        None
+    } else {
+        Some(
+            "You can't also accept this: the deals you already said yes to need those cards."
+                .to_string(),
+        )
     }
 }
 
@@ -1246,6 +1343,7 @@ pub fn update_offer_summary_display(
     >,
     trade_ui_state: Res<TradeUiState>,
     human_cards: Query<&PlayerTradeCards, With<IsHuman>>,
+    human_round: Res<HumanRound>,
 ) {
     // What the guaranteed part of the deal does to the human's hand.
     if let Some(cards) = trade_ui_state
@@ -1308,16 +1406,22 @@ pub fn update_offer_summary_display(
     }
 
     // Update validation
-    let is_valid = create_offer_state.is_valid();
+    let blocked = human_round.blocks(create_offer_state.target);
+    let is_valid = create_offer_state.is_valid() && !blocked;
     for (mut text, mut color) in &mut validation_query {
         if is_valid {
-            **text = "Ready: Propose sends it.".to_string();
+            **text = if human_round.costs_reply(create_offer_state.target) {
+                "Ready: Propose sends it at the end of the round (your one reply).".to_string()
+            } else {
+                "Ready: Propose sends it at the end of the round.".to_string()
+            };
             *color = TextColor(Color::srgb(0.4, 0.8, 0.4));
         } else {
-            **text = format!(
-                "Still to do: {}.",
-                offer_issues(&create_offer_state).join(", ")
-            );
+            let mut issues = offer_issues(&create_offer_state);
+            if blocked {
+                issues.insert(0, REPLY_USED.to_string());
+            }
+            **text = format!("Still to do: {}.", issues.join(", "));
             *color = TextColor(Color::srgb(0.8, 0.4, 0.4));
         }
     }
@@ -1352,9 +1456,10 @@ pub fn handle_publish_offer(
     trade_ui_state: Res<TradeUiState>,
     human_query: Query<&Name, With<IsHuman>>,
     names: Query<&Name>,
+    human_round: Res<HumanRound>,
 ) {
     for _ in activated.read().filter(|a| buttons.contains(a.0)) {
-        if !create_offer_state.is_valid() {
+        if !create_offer_state.is_valid() || human_round.blocks(create_offer_state.target) {
             debug!("Cannot publish invalid offer");
             continue;
         }
@@ -1374,7 +1479,6 @@ pub fn handle_publish_offer(
 
         // Create the offer entity
         let mut offer = OpenTradeOffer::new(human_entity, human_name, target, target_name);
-        offer.posted_at = (trade_phase_state.countdown_seconds * 10.0) as u32;
         offer
             .offering_guaranteed
             .clone_from(&create_offer_state.offering_guaranteed);
@@ -1403,7 +1507,6 @@ pub fn handle_decline_offer_button(
     mut offers: Query<&mut OpenTradeOffer>,
     trade_ui_state: Res<TradeUiState>,
     names: Query<&Name>,
-    trade_phase_state: Res<TradePhaseState>,
 ) {
     let Some(human) = trade_ui_state.human_player else {
         return;
@@ -1412,18 +1515,26 @@ pub fn handle_decline_offer_button(
         let Ok(mut offer) = offers.get_mut(btn.offer) else {
             continue;
         };
-        if !offer.can_accept(human) {
+        if !offer.can_accept(human) && !offer.can_confirm(human) {
             continue;
         }
-        offer.withdrawn = true;
+        // Not taking it: it lapses when the round ends.
+        offer.accept_requested = false;
+        let to = if offer.creator == human {
+            offer.accepted_by.zip(offer.accepted_by_name.clone())
+        } else {
+            Some((offer.creator, offer.creator_name.clone()))
+        };
+        let Some((to, to_name)) = to else {
+            continue;
+        };
         let name = names
             .get(human)
             .map_or_else(|_| "You".to_string(), ToString::to_string);
         commands.spawn(
             TradeTalk::new(human, name, TalkKind::Decline(None))
-                .to(offer.creator, offer.creator_name.clone())
-                .in_thread(offer.thread)
-                .at(trade_phase_state.countdown_seconds),
+                .to(to, to_name)
+                .in_thread(offer.thread),
         );
     }
 }
@@ -1507,7 +1618,7 @@ pub fn spawn_settlement_modal(
     modal_query: Query<Entity, With<SettlementModal>>,
     trade_ui_state: Res<TradeUiState>,
     human_player_query: Query<(&Name, &PlayerTradeCards), With<IsHuman>>,
-    offers_query: Query<&OpenTradeOffer>,
+    offers_query: Query<(Entity, &OpenTradeOffer)>,
 ) {
     // Only spawn if modal should be open and doesn't exist yet
     if !trade_phase_state.settlement_modal_open || !modal_query.is_empty() {
@@ -1518,7 +1629,7 @@ pub fn spawn_settlement_modal(
         return;
     };
 
-    let Ok(offer) = offers_query.get(offer_entity) else {
+    let Ok((_, offer)) = offers_query.get(offer_entity) else {
         return;
     };
 
@@ -1531,6 +1642,15 @@ pub fn spawn_settlement_modal(
     .unwrap_or_else(|| {
         panic!("No human player found for settlement modal");
     });
+
+    // Cards the human's other deals of this round need are not theirs to
+    // give here.
+    let player_cards = &hand_for_settling(
+        player_cards,
+        trade_ui_state.human_player.unwrap_or(offer.creator),
+        offer_entity,
+        offers_query,
+    );
 
     // Determine if human is creator or acceptor
     let is_creator = trade_ui_state.human_player == Some(offer.creator);
@@ -2150,8 +2270,6 @@ pub fn despawn_settlement_modal(
 pub const AI_MAX_OPEN_OFFERS: usize = 3;
 /// Deals a calamity holder cycles through, AI_MAX_OPEN_OFFERS at a time.
 const AI_DUMP_PLANS: usize = 10;
-/// Seconds an offer nobody took stays up before a calamity holder replaces it.
-const STALE_OFFER_SECONDS: f32 = 4.0;
 
 pub fn ai_create_trade_offers(
     mut commands: Commands,
@@ -2167,72 +2285,33 @@ pub fn ai_create_trade_offers(
         Without<IsHuman>,
     >,
     traders: Query<(Entity, &Name, &PlayerCities), With<CanTrade>>,
-    mut existing_offers: Query<&mut OpenTradeOffer>,
+    existing_offers: Query<&OpenTradeOffer>,
     talk: Query<(Entity, &TradeTalk)>,
-    humans: Query<(), With<IsHuman>>,
-    mut ai_offer_timer: Local<f32>,
-    mut trade_phase_state: ResMut<TradePhaseState>,
+    rounds: Res<TradeRounds>,
+    mut replies: ResMut<RepliesUsed>,
 ) {
-    let now = trade_phase_state.countdown_seconds;
-    // A creator whose offer was just taken withdraws its others: it named
-    // cards in all of them and can only settle one trade at a time.
-    let committed: Vec<Entity> = existing_offers
-        .iter()
-        .filter(|o| o.is_settling())
-        .map(|o| o.creator)
-        .collect();
-    for mut offer in &mut existing_offers {
-        if committed.contains(&offer.creator) && offer.accepted_by.is_none() && !offer.withdrawn {
-            offer.withdrawn = true;
-        }
-    }
-
-    // Table time: slower while a human is trading, stopped while paused.
-    *ai_offer_timer += trade_phase_state.table_delta;
-    if *ai_offer_timer < 1.0 {
-        return;
-    }
-    *ai_offer_timer = 0.0;
-
     let mut rng = rand::rng();
     let table = TableKnowledge::from_talk(talk.iter());
-    // Who gets to speak first varies, as the round may be capped.
-    let mut order: Vec<_> = ai_players.iter().collect();
-    order.shuffle(&mut rng);
-    let budget = trade_phase_state.ai_budget(false);
-    let mut posted = 0;
-    for (ai_entity, ai_name, ai_cards, _, personality, trust) in order {
-        if posted >= budget {
-            break;
-        }
-        // Personality gate: eager traders flood the table with offers, reluctant
-        // ones post less often.
-        if rng.random::<f32>() > offer_creation_chance(&personality.weights) {
-            continue;
-        }
-        if existing_offers.iter().any(|o| {
-            o.is_settling() && (o.creator == ai_entity || o.accepted_by == Some(ai_entity))
-        }) {
+    let last_round = rounds.round.saturating_sub(1);
+    for (ai_entity, ai_name, ai_cards, _, personality, trust) in &ai_players {
+        // Answering who sent us something is free; anyone else costs the
+        // round's one reply.
+        let free = incoming_senders(
+            ai_entity,
+            last_round,
+            talk.iter().map(|(_, t)| t),
+            existing_offers,
+        );
+        // Personality gate: eager traders propose most rounds, reluctant
+        // ones less often -- unless someone is talking to them.
+        if free.is_empty() && rng.random::<f32>() > offer_creation_chance(&personality.weights) {
             continue;
         }
         let holds_calamity = ai_cards.has_tradeable_calamity();
-        // A calamity holder takes down an offer nobody took after a while
-        // and tries another deal; the rest leave theirs up.
-        if holds_calamity {
-            let stale = existing_offers
-                .iter_mut()
-                .filter(|o| o.creator == ai_entity && !o.withdrawn && o.accepted_by.is_none())
-                .filter(|o| o.posted_at as f32 / 10.0 - now >= STALE_OFFER_SECONDS)
-                .filter(|o| !held_for_human(o, |e| humans.contains(e), now))
-                .max_by_key(|o| o.posted_at);
-            if let Some(mut stale) = stale {
-                stale.withdrawn = true;
-            }
-        }
         // (addressee, asked-for cards) of the proposals it has out.
         let open: Vec<(Option<Entity>, HashMap<TradeCard, usize>)> = existing_offers
             .iter()
-            .filter(|o| o.creator == ai_entity && !o.withdrawn && o.accepted_by.is_none())
+            .filter(|o| o.creator == ai_entity && o.is_open())
             .map(|o| (o.target, o.wanting_guaranteed.clone()))
             .collect();
         if open.len() >= AI_MAX_OPEN_OFFERS {
@@ -2258,7 +2337,7 @@ pub fn ai_create_trade_offers(
         let aiming = ai_cards.number_of_cards_for_trade_card(TradeCard::Treachery) > 0
             && !existing_offers
                 .iter()
-                .any(|o| o.creator == ai_entity && !o.withdrawn && o.accepted_by.is_none());
+                .any(|o| o.creator == ai_entity && o.is_open());
         let victim = if aiming {
             let others: Vec<(Entity, usize)> = traders
                 .iter()
@@ -2281,14 +2360,7 @@ pub fn ai_create_trade_offers(
         // and among equally good fits the more profitable deal (earlier in
         // `plans`) wins.
         let plan_count = plans.len().max(1) as f32;
-        // A human answers one proposal at a time: while ours to them is
-        // still waiting, they get no other from us.
-        let waiting_on_human: Vec<Entity> = existing_offers
-            .iter()
-            .filter(|o| o.creator == ai_entity && !o.withdrawn && o.accepted_by.is_none())
-            .filter_map(|o| o.target)
-            .filter(|t| humans.contains(*t))
-            .collect();
+        let reply_left = !replies.0.contains(&ai_entity);
         let choice = plans
             .into_iter()
             .enumerate()
@@ -2300,7 +2372,7 @@ pub fn ai_create_trade_offers(
                 candidates
                     .into_iter()
                     .filter(|p| !open.contains(&(Some(*p), plan.want.clone())))
-                    .filter(|p| !waiting_on_human.contains(p))
+                    .filter(|p| reply_left || free.contains(p))
                     .map(|p| {
                         let fit = table.partner_score(ai_entity, p, &plan.give, &plan.want);
                         let key = fit
@@ -2364,15 +2436,15 @@ pub fn ai_create_trade_offers(
         offer.wanting_guaranteed = plan.want;
         // Getting rid of a calamity: ask for no more than the rules require.
         offer.wanting_hidden_count = if holds_calamity { 1 } else { hidden };
-        offer.posted_at = (now * 10.0) as u32;
 
         if offer.is_valid() {
-            trade_phase_state.last_new_offer_at = now;
+            if !free.contains(&target) {
+                replies.0.insert(ai_entity);
+            }
             if holds_calamity {
                 info!("[TRADE_DIAG] {ai_name} offers with a calamity, hidden={hidden}");
             }
             commands.spawn(offer);
-            posted += 1;
             debug!(
                 "{} created a trade offer (expects +{}, bluffing: {lies})",
                 ai_name, plan.gain
@@ -2424,21 +2496,11 @@ pub fn acceptor_trade_gain(
     ))
 }
 
-/// AI accepts trade offers that benefit them.
-/// Criteria: The trade must either increase the AI's total stack value OR enable trading away a calamity.
-/// A live proposal to a human, still inside its hold (see
-/// [`HUMAN_HOLD_SECONDS`]).
-pub(crate) fn held_for_human(
-    offer: &OpenTradeOffer,
-    is_human: impl Fn(Entity) -> bool,
-    now: f32,
-) -> bool {
-    !offer.withdrawn
-        && offer.accepted_by.is_none()
-        && offer.target.is_some_and(is_human)
-        && offer.posted_at as f32 / 10.0 - now < HUMAN_HOLD_SECONDS
-}
-
+/// Each round an AI answers what is waiting on it. Proposals made to it: it
+/// says yes to the most profitable ones its hand can pay for together, and
+/// no (out loud) to those not worth taking. Deals of its own that came back
+/// to it: it confirms the ones it can still pay for.
+/// Criteria: the trade must increase the AI's stack value OR pass on a calamity.
 pub fn ai_accept_trade_offers(
     ai_players: Query<
         (
@@ -2455,34 +2517,14 @@ pub fn ai_accept_trade_offers(
     mut offers: Query<(Entity, &mut OpenTradeOffer)>,
     // Not the Pirate Nation, which owns cities too.
     cities: Query<&PlayerCities, With<crate::player::Player>>,
-    trade_phase_state: Res<TradePhaseState>,
-    humans: Query<(), With<IsHuman>>,
     mut commands: Commands,
 ) {
-    let now = trade_phase_state.countdown_seconds;
-    // Makers waiting on a human's answer make no other deal meanwhile, so
-    // the cards they offered the human are still theirs to give.
-    let holding: HashSet<Entity> = offers
-        .iter()
-        .filter(|(_, o)| held_for_human(o, |e| humans.contains(e), now))
-        .map(|(_, o)| o.creator)
-        .collect();
     let most_cities = cities
         .iter()
         .map(PlayerCities::number_of_cities)
         .max()
         .unwrap_or(0);
     for (ai_entity, ai_name, ai_cards, _, personality, ai_civ_cards, trust) in ai_players.iter() {
-        // One trade at a time: the cards it would hand over are only known
-        // to be free while no other deal of ours is waiting to settle.
-        let busy = |e: Entity, offers: &Query<(Entity, &mut OpenTradeOffer)>| {
-            offers
-                .iter()
-                .any(|(_, o)| o.is_settling() && (o.creator == e || o.accepted_by == Some(e)))
-        };
-        if busy(ai_entity, &offers) || holding.contains(&ai_entity) {
-            continue;
-        }
         let has_mining = ai_civ_cards.is_some_and(|c| c.owns(&CivCardName::Mining));
         // A poor hand has little to lose: the risk-takers gamble on it.
         let weak_hand = ai_cards.total_stack_value() < 15;
@@ -2495,14 +2537,10 @@ pub fn ai_accept_trade_offers(
         let aversion = personality.weights.calamity_aversion;
         let holds_treachery = ai_cards.number_of_cards_for_trade_card(TradeCard::Treachery) > 0;
 
-        // Judge every proposal made to us; take the best, not the first.
+        // Judge every proposal made to us.
         let judged: Vec<(Entity, Option<(f32, bool)>)> = offers
             .iter()
-            .filter(|(_, o)| {
-                o.can_accept(ai_entity)
-                    && !busy(o.creator, &offers)
-                    && !holding.contains(&o.creator)
-            })
+            .filter(|(_, o)| o.can_accept(ai_entity))
             .map(|(e, o)| {
                 let partner_trust = trust.map_or(DEFAULT_TRUST, |t| t.of(o.creator));
                 let verdict = acceptor_trade_gain(ai_cards, o, has_mining, partner_trust, aversion)
@@ -2530,46 +2568,71 @@ pub fn ai_accept_trade_offers(
                 (e, verdict)
             })
             .collect();
-        let best = judged
+
+        // Our own deals that came back: confirming them comes first, they
+        // were our idea. Then the best of what was proposed to us.
+        let mut confirm: Vec<Entity> = offers
+            .iter()
+            .filter(|(_, o)| o.can_confirm(ai_entity))
+            .map(|(e, _)| e)
+            .collect();
+        confirm.sort();
+        let mut best: Vec<(Entity, f32, bool)> = judged
             .iter()
             .filter_map(|(e, v)| v.map(|(gain, dumps)| (*e, gain, dumps)))
-            .max_by(|a, b| a.1.total_cmp(&b.1));
+            .collect();
+        best.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut promised: Vec<DealPayment> = Vec::new();
+        let mut yes = |offer: &mut OpenTradeOffer, side: DealPayment| -> bool {
+            let mut with = promised.clone();
+            with.push(side.clone());
+            if can_cover(ai_cards, &with) && offer.request_accept(ai_entity) {
+                promised.push(side);
+                true
+            } else {
+                false
+            }
+        };
+        for offer_entity in confirm {
+            if let Ok((_, mut offer)) = offers.get_mut(offer_entity) {
+                let side = DealPayment::creator_side(&offer);
+                if yes(&mut offer, side) {
+                    debug!(
+                        "{ai_name} confirms its deal with {:?}",
+                        offer.accepted_by_name
+                    );
+                }
+            }
+        }
+        for (offer_entity, gain, dumps_calamity) in best {
+            if let Ok((_, mut offer)) = offers.get_mut(offer_entity) {
+                let side = DealPayment::acceptor_side(&offer);
+                if yes(&mut offer, side) {
+                    debug!(
+                        "{} accepts the trade offer from {} (expected {:+.1}, calamity out: {})",
+                        ai_name, offer.creator_name, gain, dumps_calamity
+                    );
+                }
+            }
+        }
 
-        // Turn down, out loud, what is not worth taking once it has been on
-        // the table a moment; the maker can then try someone else.
+        // Turn down, out loud, what is not worth taking; it lapses when the
+        // round ends and the maker can try someone else.
         for (offer_entity, verdict) in &judged {
             if verdict.is_some() {
                 continue;
             }
-            let Ok((_, mut offer)) = offers.get_mut(*offer_entity) else {
+            let Ok((_, offer)) = offers.get(*offer_entity) else {
                 continue;
             };
-            if (offer.posted_at as f32 / 10.0 - now) < DECLINE_AFTER_SECONDS {
-                continue;
-            }
-            offer.withdrawn = true;
             commands.spawn(
                 TradeTalk::new(ai_entity, ai_name.to_string(), TalkKind::Decline(None))
                     .to(offer.creator, offer.creator_name.clone())
-                    .in_thread(offer.thread)
-                    .at(now),
-            );
-        }
-
-        if let Some((offer_entity, gain, dumps_calamity)) = best
-            && let Ok((_, mut offer)) = offers.get_mut(offer_entity)
-        {
-            offer.accept(ai_entity, ai_name.to_string());
-            debug!(
-                "{} accepted trade offer from {} (expected {:+.1}, calamity out: {})",
-                ai_name, offer.creator_name, gain, dumps_calamity
+                    .in_thread(offer.thread),
             );
         }
     }
 }
-
-/// Seconds a proposal an AI does not want sits before it says no.
-const DECLINE_AFTER_SECONDS: f32 = 1.5;
 
 /// Finalize fully-settled OpenTradeOffer entities: exchange cards and despawn.
 /// Called every frame; each offer is processed exactly once.
@@ -2579,6 +2642,11 @@ pub fn finalize_settled_open_offers(
     mut command_writer: MessageWriter<SendTradingCardsCommand>,
     mut trust: Query<&mut TradeTrust>,
 ) {
+    // A round's deals change hands together, once all of them are settled:
+    // the cards each side chose were picked from the hand as it was.
+    if settled_offers.iter().any(|(_, o)| o.is_settling()) {
+        return;
+    }
     for (offer_entity, offer) in settled_offers.iter() {
         if !offer.is_settled() {
             continue;
@@ -2650,14 +2718,9 @@ pub fn finalize_settled_open_offers(
     }
 }
 
-/// Countdown below which no AI waits any longer.
-const STAY_AT_TABLE_UNTIL: f32 = 60.0;
-/// An AI leaves once no new offer has gone up for this long.
-const QUIET_TABLE_SECONDS: f32 = 3.0;
-
-/// Remove CanTrade from AI players once they have no pending offers.
-/// Waits until 5 seconds have elapsed in the trade phase (countdown drops below 85)
-/// to give `ai_create_trade_offers` time to fire before concluding.
+/// When a round opens, an AI with nothing more to do leaves the table: past
+/// the rounds its personality stays for, with no calamity to pass on and
+/// nothing waiting on its answer.
 pub fn ai_stop_trading_when_ready(
     mut commands: Commands,
     ai_players: Query<
@@ -2665,58 +2728,86 @@ pub fn ai_stop_trading_when_ready(
         (With<CanTrade>, Without<IsHuman>),
     >,
     offers: Query<&OpenTradeOffer>,
-    trade_phase_state: Res<TradePhaseState>,
+    talk: Query<&TradeTalk>,
+    rounds: Res<TradeRounds>,
 ) {
+    let last_round = rounds.round.saturating_sub(1);
     for (ai_entity, personality, name, cards) in ai_players.iter() {
-        // Each personality keeps trading for a different slice of the phase: eager
-        // traders hold out near the end, reluctant ones bail almost immediately.
-        let now = trade_phase_state.countdown_seconds;
-        if now > stop_trading_threshold(&personality.weights) {
+        if rounds.round < stop_trading_round(&personality.weights) {
             continue;
         }
-        // Stay while there is still a calamity to pass on, or while new
-        // offers keep coming -- up to a point.
-        if now > STAY_AT_TABLE_UNTIL
-            && (cards.has_tradeable_calamity()
-                || trade_phase_state.last_new_offer_at - now < QUIET_TABLE_SECONDS)
-        {
+        if cards.has_tradeable_calamity() && rounds.round < MAX_TRADE_ROUNDS {
             continue;
         }
-
-        // Only block on offers that have been accepted but aren't fully settled yet.
-        // Unaccepted offers don't prevent the player from stopping — they'll be cleaned
-        // up on phase exit.
-        let has_pending = offers.iter().any(|o| {
-            o.is_settling() && (o.creator == ai_entity || o.accepted_by == Some(ai_entity))
-        });
-
-        if !has_pending {
-            if cards.has_tradeable_calamity() {
-                info!(
-                    "[TRADE_DIAG] {name} stops trading with a calamity at {:.0}s left",
-                    trade_phase_state.countdown_seconds
-                );
-            }
-            commands.entity(ai_entity).remove::<CanTrade>();
+        let spoken_to = !incoming_senders(ai_entity, last_round, talk, offers).is_empty();
+        let has_proposals_out = offers.iter().any(|o| o.creator == ai_entity && o.is_open());
+        if spoken_to || has_proposals_out {
+            continue;
         }
+        if cards.has_tradeable_calamity() {
+            info!(
+                "[TRADE_DIAG] {name} stops trading with a calamity in round {}",
+                rounds.round
+            );
+        }
+        commands.entity(ai_entity).insert(LeavingTrade);
     }
 }
 
-/// AI settles trades by selecting cards
+/// What `player` can still hand over in deal `settling`: its hand minus the
+/// cards its other deals of the round take (the ones it chose for them, or
+/// their named cards while it has not chosen yet). All deals of a round
+/// change hands together, so the hand itself has not changed yet.
+pub fn hand_for_settling<'a>(
+    hand: &PlayerTradeCards,
+    player: Entity,
+    settling: Entity,
+    offers: impl IntoIterator<Item = (Entity, &'a OpenTradeOffer)>,
+) -> PlayerTradeCards {
+    let mut left = hand.clone();
+    for (e, o) in offers {
+        if e == settling || o.accepted_by.is_none() || o.awaiting_maker || o.withdrawn {
+            continue;
+        }
+        let (chosen, named) = if o.creator == player {
+            (&o.creator_actual_cards, &o.offering_guaranteed)
+        } else if o.accepted_by == Some(player) {
+            (&o.acceptor_actual_cards, &o.wanting_guaranteed)
+        } else {
+            continue;
+        };
+        for (card, n) in chosen.as_ref().unwrap_or(named) {
+            left.remove_n_trade_cards(*n, *card);
+        }
+    }
+    left
+}
+
+/// AI settles trades by selecting cards: one deal after the other, each
+/// from what its earlier deals left.
 pub fn ai_settle_trades(
     ai_players: Query<(Entity, &Name, &PlayerTradeCards), Without<IsHuman>>,
-    mut offers: Query<&mut OpenTradeOffer>,
+    mut offers: Query<(Entity, &mut OpenTradeOffer)>,
 ) {
     for (ai_entity, ai_name, ai_cards) in ai_players.iter() {
-        for mut offer in &mut offers {
-            if !offer.is_settling() {
+        let mut mine: Vec<Entity> = offers
+            .iter()
+            .filter(|(_, o)| o.is_settling())
+            .filter(|(_, o)| {
+                (o.creator == ai_entity && o.creator_actual_cards.is_none())
+                    || (o.accepted_by == Some(ai_entity) && o.acceptor_actual_cards.is_none())
+            })
+            .map(|(e, _)| e)
+            .collect();
+        mine.sort();
+        for offer_entity in mine {
+            let hand = hand_for_settling(ai_cards, ai_entity, offer_entity, &offers);
+            let Ok((_, mut offer)) = offers.get_mut(offer_entity) else {
                 continue;
-            }
-
-            // Check if AI is creator and needs to settle
-            if offer.creator == ai_entity && offer.creator_actual_cards.is_none() {
+            };
+            if offer.creator == ai_entity {
                 let cards = ai_select_settlement_cards(
-                    ai_cards,
+                    &hand,
                     &offer.offering_guaranteed,
                     offer.offering_hidden_count,
                 );
@@ -2724,12 +2815,9 @@ pub fn ai_settle_trades(
                     offer.settle_creator(cards);
                     debug!("{} settled trade as creator", ai_name);
                 }
-            }
-
-            // Check if AI is acceptor and needs to settle
-            if offer.accepted_by == Some(ai_entity) && offer.acceptor_actual_cards.is_none() {
+            } else {
                 let cards = ai_select_settlement_cards(
-                    ai_cards,
+                    &hand,
                     &offer.wanting_guaranteed,
                     offer.wanting_hidden_count,
                 );
@@ -2833,85 +2921,5 @@ mod trust_tests {
 
         let trust = app.world().get::<TradeTrust>(ai).unwrap();
         assert!(trust.of(human) < DEFAULT_TRUST, "trust {}", trust.of(human));
-    }
-}
-
-#[cfg(test)]
-mod human_hold_tests {
-    use super::*;
-
-    fn offer_to(target: Entity, posted_at_seconds: f32) -> OpenTradeOffer {
-        let mut offer = OpenTradeOffer::new(Entity::PLACEHOLDER, "Crete", Some(target), None);
-        offer.posted_at = (posted_at_seconds * 10.0) as u32;
-        offer
-    }
-
-    /// A fresh proposal to a human is held; it lapses after the hold, and
-    /// proposals to AIs are never held.
-    #[test]
-    fn a_fresh_proposal_to_a_human_is_held_for_a_while() {
-        let human = Entity::from_raw_u32(7).unwrap();
-        let ai = Entity::from_raw_u32(8).unwrap();
-        let is_human = |e: Entity| e == human;
-        // Posted at 90 s on the countdown.
-        assert!(held_for_human(&offer_to(human, 90.0), is_human, 85.0));
-        assert!(!held_for_human(
-            &offer_to(human, 90.0),
-            is_human,
-            90.0 - HUMAN_HOLD_SECONDS - 0.1
-        ));
-        assert!(!held_for_human(&offer_to(ai, 90.0), is_human, 85.0));
-        let mut answered = offer_to(human, 90.0);
-        answered.withdrawn = true;
-        assert!(!held_for_human(&answered, is_human, 85.0));
-    }
-}
-
-#[cfg(test)]
-mod pace_tests {
-    use super::*;
-    use bevy::ecs::system::RunSystemOnce;
-    use std::time::Duration;
-
-    fn table(human_trading: bool) -> World {
-        let mut world = World::new();
-        let mut time = Time::<()>::default();
-        time.advance_by(Duration::from_secs(3));
-        world.insert_resource(time);
-        world.insert_resource(TradePhaseState {
-            countdown_seconds: 90.0,
-            ..Default::default()
-        });
-        let human = world.spawn(IsHuman).id();
-        if human_trading {
-            world.entity_mut(human).insert(CanTrade);
-        }
-        world.spawn(CanTrade);
-        world
-    }
-
-    /// Three real seconds are one table second while a human trades; once
-    /// they are done the table runs at full speed again.
-    #[test]
-    fn a_human_at_the_table_slows_it_to_reading_speed() {
-        let mut world = table(true);
-        world
-            .run_system_once(update_trade_countdown_display)
-            .unwrap();
-        let state = world.resource::<TradePhaseState>();
-        assert!((state.countdown_seconds - 89.0).abs() < 1e-4);
-        assert!((state.table_delta - 1.0).abs() < 1e-4);
-        assert_eq!(
-            state.ai_budget(true),
-            crate::civilization::concepts::trade::HUMAN_TABLE_TALK_PER_ROUND
-        );
-
-        let mut world = table(false);
-        world
-            .run_system_once(update_trade_countdown_display)
-            .unwrap();
-        let state = world.resource::<TradePhaseState>();
-        assert!((state.countdown_seconds - 87.0).abs() < 1e-4);
-        assert_eq!(state.ai_budget(true), usize::MAX);
     }
 }

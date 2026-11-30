@@ -24,6 +24,8 @@ impl Plugin for ProtocolPlugin {
             .add_direction(NetworkDirection::ClientToServer);
         app.register_message::<SettleTradeOffer>()
             .add_direction(NetworkDirection::ClientToServer);
+        app.register_message::<EndTradeRound>()
+            .add_direction(NetworkDirection::ClientToServer);
 
         // Server → Client
         app.register_message::<JoinAccepted>()

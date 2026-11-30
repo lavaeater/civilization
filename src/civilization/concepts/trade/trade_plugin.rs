@@ -5,10 +5,15 @@ use crate::civilization::concepts::trade::trade_composer::{
 use crate::civilization::concepts::trade::trade_events::SendTradingCardsCommand;
 use crate::civilization::concepts::trade::trade_inbox::{
     TradeInbox, collect_inbox, handle_inbox_buttons, handle_table_log_toggle, inbox_shortcuts,
-    render_inbox_card, render_my_deals, render_table_log,
+    render_inbox_card, render_my_deals, render_on_the_table, render_table_log,
 };
 use crate::civilization::concepts::trade::trade_resources::{
     CreateOfferState, TradeCountdown, TradePhaseState, TradeUiState,
+};
+use crate::civilization::concepts::trade::trade_rounds::{
+    HumanRound, TradeRounds, advance_trade_round, ai_should_plan, begin_ai_planning,
+    end_trade_rounds, finish_ai_planning, resolve_trade_round, stamp_offer, stamp_talk,
+    track_human_round,
 };
 use crate::civilization::concepts::trade::trade_systems::*;
 use crate::civilization::concepts::trade::trade_table_ui::{
@@ -17,7 +22,7 @@ use crate::civilization::concepts::trade::trade_table_ui::{
     update_talk_composer,
 };
 use crate::civilization::concepts::trade::trade_talk::{
-    TalkDraft, ai_trade_talk, clear_withdrawn_offers, log_new_talk, prune_old_talk,
+    RepliesUsed, TalkDraft, ai_trade_talk, clear_withdrawn_offers, log_new_talk, prune_old_talk,
     withdraw_unfulfillable_proposals,
 };
 use crate::civilization::concepts::trade::trade_triggers::{can_trade_removed, offer_published};
@@ -34,12 +39,18 @@ impl Plugin for TradePlugin {
             .init_resource::<CreateOfferState>()
             .init_resource::<TalkDraft>()
             .init_resource::<TradeInbox>()
+            .init_resource::<TradeRounds>()
+            .init_resource::<RepliesUsed>()
+            .init_resource::<HumanRound>()
             .add_message::<SendTradingCardsCommand>()
             .add_systems(
                 OnEnter(GameActivity::Trade),
                 (setup_trade, setup_trade_phase_ui),
             )
-            .add_systems(OnExit(GameActivity::Trade), cleanup_trade_phase_ui)
+            .add_systems(
+                OnExit(GameActivity::Trade),
+                (cleanup_trade_phase_ui, end_trade_rounds),
+            )
             .add_systems(
                 Update,
                 (
@@ -53,6 +64,8 @@ impl Plugin for TradePlugin {
                     update_trade_countdown_display,
                     update_player_trading_status,
                     handle_done_trading_button,
+                    handle_end_round_button,
+                    track_human_round,
                     handle_create_offer_button,
                     handle_accept_offer_button,
                     update_human_done_ui,
@@ -97,6 +110,7 @@ impl Plugin for TradePlugin {
                     handle_inbox_buttons,
                     render_inbox_card,
                     render_my_deals,
+                    render_on_the_table,
                     handle_table_log_toggle,
                     render_table_log,
                 )
@@ -119,12 +133,28 @@ impl Plugin for TradePlugin {
             .add_systems(
                 Update,
                 (
-                    ai_create_trade_offers,
+                    begin_ai_planning,
+                    ai_stop_trading_when_ready,
                     ai_accept_trade_offers,
+                    ai_create_trade_offers,
+                    ai_trade_talk,
+                    finish_ai_planning,
+                )
+                    .chain()
+                    .run_if(in_state(GameActivity::Trade))
+                    .run_if(ai_should_plan),
+            )
+            .add_systems(
+                Update,
+                (resolve_trade_round, advance_trade_round)
+                    .chain()
+                    .run_if(in_state(GameActivity::Trade)),
+            )
+            .add_systems(
+                Update,
+                (
                     ai_settle_trades,
                     finalize_settled_open_offers,
-                    ai_stop_trading_when_ready,
-                    ai_trade_talk,
                     withdraw_unfulfillable_proposals,
                     clear_withdrawn_offers,
                     prune_old_talk,
@@ -132,6 +162,8 @@ impl Plugin for TradePlugin {
                 )
                     .run_if(in_state(GameActivity::Trade)),
             )
+            .add_observer(stamp_talk)
+            .add_observer(stamp_offer)
             .add_observer(offer_published)
             .add_observer(can_trade_removed);
     }

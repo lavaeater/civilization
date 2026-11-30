@@ -80,6 +80,7 @@ struct PlayerInfo {
 }
 
 /// An `OpenTradeOffer`, flattened to owned data for the API.
+#[allow(clippy::struct_excessive_bools)]
 struct OfferInfo {
     id: u64,
     creator: Entity,
@@ -93,6 +94,10 @@ struct OfferInfo {
     offering_claimed: Vec<(String, usize)>,
     wanting_guaranteed: Vec<(String, usize)>,
     wanting_hidden: usize,
+    /// The trade round it was made in.
+    round: u32,
+    accept_requested: bool,
+    awaiting_maker: bool,
 }
 
 impl OfferInfo {
@@ -107,6 +112,8 @@ impl OfferInfo {
 
 struct Snapshot {
     phase: String,
+    /// The trade round being played; 0 outside trade.
+    trade_round: u32,
     /// Every agent-controlled player (each `AgentControlled` + `IsHuman`, not `StupidAi`).
     players: Vec<PlayerInfo>,
     /// Area entity → printed area id, for describing moves that reference areas.
@@ -288,14 +295,16 @@ pub fn poll_agent_api(
     )>,
     mut writers: MoveWriters,
     mut pending_waits: NonSendMut<PendingWaits>,
+    rounds: Option<Res<TradeRounds>>,
 ) {
-    let snapshot = build_snapshot(
+    let mut snapshot = build_snapshot(
         activity.as_ref(),
         &controlled_query,
         &area_query,
         &offer_query,
         &faction_query,
     );
+    snapshot.trade_round = rounds.map_or(0, |r| r.round);
 
     while let Ok(Some(request)) = server.server.try_recv() {
         let mut request = request;
@@ -344,9 +353,29 @@ pub fn poll_agent_api(
                     .or(faction_q);
                 match snapshot.select(faction.as_deref()) {
                     Ok(p) => {
-                        commands.entity(p.player).remove::<CanTrade>();
+                        // Leaves when the round ends; deals accepted this
+                        // round still count.
+                        commands
+                            .entity(p.player)
+                            .insert((LeavingTrade, RoundSubmitted));
                         json!({ "ok": true, "stopped": p.faction_str() })
                     }
+                    Err(e) => e,
+                }
+            }
+            (Method::Post, "/trade/end_round") => {
+                let payload = read_json_body(&mut request);
+                let faction = payload
+                    .get("faction")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or(faction_q.clone());
+                match snapshot.select(faction.as_deref()) {
+                    Ok(p) if p.can_trade => {
+                        commands.entity(p.player).insert(RoundSubmitted);
+                        json!({ "ok": true, "ended_round": snapshot.trade_round })
+                    }
+                    Ok(_) => json!({ "ok": false, "error": "not trading" }),
                     Err(e) => e,
                 }
             }
@@ -370,8 +399,9 @@ pub fn poll_agent_api(
                         match offer_query.get_mut(entity) {
                             Err(_) => json!({ "ok": false, "error": "no such offer" }),
                             Ok((_, mut offer)) => {
-                                if offer.accept(player, name) {
-                                    json!({ "ok": true, "accepted_offer": entity.to_bits().to_string(), "creator": offer.creator_name })
+                                let _ = name;
+                                if offer.request_accept(player) {
+                                    json!({ "ok": true, "accepted_offer": entity.to_bits().to_string(), "creator": offer.creator_name, "note": "binds when the round ends, if your hand covers everything you accepted" })
                                 } else {
                                     json!({ "ok": false, "error": "cannot accept (own offer, already accepted/withdrawn, or not the target)" })
                                 }
@@ -571,7 +601,7 @@ pub fn poll_agent_api(
                 "/state", "/players", "/moves?faction=", "POST /move {faction?,index,number?}",
                 "/wait?faction=&timeout_ms= (long-poll until your turn)",
                 "/trade?faction=", "POST /trade/stop {faction?}",
-                "POST /trade/accept {faction?,id}",
+                "POST /trade/accept {faction?,id}", "POST /trade/end_round {faction?}",
                 "POST /trade/offer {faction?,offering_guaranteed,offering_hidden,offering_claimed?,wanting_guaranteed,wanting_hidden,target?}",
                 "POST /trade/settle {faction?,id,cards}",
             ] }),
@@ -661,6 +691,9 @@ fn build_snapshot(
             offering_claimed: card_counts(&o.offering_claimed),
             wanting_guaranteed: card_counts(&o.wanting_guaranteed),
             wanting_hidden: o.wanting_hidden_count,
+            round: o.round,
+            accept_requested: o.accept_requested,
+            awaiting_maker: o.awaiting_maker,
         })
         .collect();
 
@@ -698,6 +731,7 @@ fn build_snapshot(
 
     Snapshot {
         phase,
+        trade_round: 0,
         players,
         area_ids,
         offers,
@@ -780,6 +814,8 @@ fn trade_json(snapshot: &Snapshot, faction: Option<&str>) -> Value {
     let offers: Vec<Value> = snapshot
         .offers
         .iter()
+        // Made this round by someone else: the table sees it next round.
+        .filter(|o| o.round < snapshot.trade_round || o.creator == player.player)
         .map(|o| {
             json!({
                 "id": o.id.to_string(),
@@ -794,12 +830,17 @@ fn trade_json(snapshot: &Snapshot, faction: Option<&str>) -> Value {
                 "wanting_guaranteed": map_json(&o.wanting_guaranteed),
                 "wanting_hidden": o.wanting_hidden,
                 "can_accept": o.can_accept(player.player),
+                "round": o.round,
+                "you_accept": o.accept_requested && o.target == Some(player.player),
+                "back_to_you_to_keep": o.awaiting_maker && o.creator == player.player,
             })
         })
         .collect();
     json!({
         "faction": player.faction_str(),
         "phase": snapshot.phase,
+        "trade_round": snapshot.trade_round,
+        "rules": "Trade goes in rounds. Each round: keep or change your statement, answer what was sent to you (accept binds at round end), reply to one more thing, then POST /trade/end_round.",
         "can_trade": player.can_trade,
         "hand": map_json(&player.hand),
         "offers": offers,
@@ -1048,6 +1089,9 @@ mod tests {
             offering_claimed: vec![],
             wanting_guaranteed: vec![],
             wanting_hidden: 0,
+            round: 1,
+            accept_requested: false,
+            awaiting_maker: false,
         };
         assert!(!offer.can_accept(other), "unaddressed offer: nobody");
         assert!(!offer.can_accept(creator), "creator can't accept own offer");

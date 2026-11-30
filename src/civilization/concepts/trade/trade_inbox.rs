@@ -10,9 +10,12 @@ use crate::civilization::concepts::acquire_trade_cards::{PlayerTradeCards, Trade
 use crate::civilization::concepts::trade::trade_components::{CanTrade, OpenTradeOffer};
 use crate::civilization::concepts::trade::trade_functions::describe_outcome;
 use crate::civilization::concepts::trade::trade_resources::{TradePhaseState, TradeUiState};
+use crate::civilization::concepts::trade::trade_rounds::{
+    HumanRound, RoundStep, TradeRounds, is_statement,
+};
 use crate::civilization::concepts::trade::trade_systems::{
     ACCEPT_OFFER_PALETTE, AcceptOfferButton, CREATE_OFFER_PALETTE, DONE_TRADING_PALETTE,
-    DeclineOfferButton,
+    DeclineOfferButton, why_cannot_accept_now,
 };
 use crate::civilization::concepts::trade::trade_table_ui::{
     LineAction, ProposalAction, ProposalActionButton, TalkLineButton, side_text, small_button,
@@ -179,24 +182,28 @@ fn is_live(
 ) -> bool {
     match item.kind {
         InboxKind::Talk(e) => talk.get(e).is_ok_and(|t| at_table.contains(t.speaker)),
-        InboxKind::Proposal(e) => offers.get(e).is_ok_and(|o| o.can_accept(human)),
+        InboxKind::Proposal(e) => offers
+            .get(e)
+            .is_ok_and(|o| o.can_accept(human) || o.can_confirm(human)),
         InboxKind::Notice => true,
     }
 }
 
-/// Files what was said: the log gets everything, the inbox what concerns
-/// the human.
+/// Files what was said once the table sees it, when a new round opens: the
+/// log gets everything, the inbox what concerns the human.
 #[allow(clippy::too_many_arguments)]
 pub fn collect_inbox(
     mut inbox: ResMut<TradeInbox>,
     trade_ui_state: Res<TradeUiState>,
+    rounds: Option<Res<TradeRounds>>,
     hands: Query<&PlayerTradeCards>,
-    new_talk: Query<(Entity, &TradeTalk), Added<TradeTalk>>,
-    new_offers: Query<(Entity, &OpenTradeOffer), Added<OpenTradeOffer>>,
+    all_talk: Query<(Entity, &TradeTalk)>,
+    all_offers: Query<(Entity, &OpenTradeOffer)>,
     changed_offers: Query<(Entity, &OpenTradeOffer), Changed<OpenTradeOffer>>,
     talk: Query<&TradeTalk>,
     offers: Query<&OpenTradeOffer>,
     at_table: Query<(), With<CanTrade>>,
+    mut collected: Local<u32>,
 ) {
     let Some(human) = trade_ui_state.human_player else {
         return;
@@ -204,40 +211,74 @@ pub fn collect_inbox(
     let Ok(hand) = hands.get(human) else {
         return;
     };
-
-    let mut said: Vec<(u32, Entity, &TradeTalk)> =
-        new_talk.iter().map(|(e, t)| (t.said_at, e, t)).collect();
-    // The countdown runs down: the highest was said first.
-    said.sort_by_key(|(at, e, _)| (std::cmp::Reverse(*at), *e));
-    for (_, entity, t) in said {
-        inbox.log.push(format!("💬 {}", t.line()));
-        let thread = t.thread.unwrap_or(entity);
-        if let Some(priority) = talk_priority(t, human, hand)
-            && !inbox.muted(t.speaker, thread)
-        {
-            inbox.push(InboxItem {
-                kind: InboxKind::Talk(entity),
-                line: t.line(),
-                priority,
-                speaker: Some(t.speaker),
-                thread: Some(thread),
-            });
-        }
+    let round = rounds
+        .as_ref()
+        .filter(|r| r.step == RoundStep::Planning)
+        .map_or(0, |r| r.round);
+    if round < *collected {
+        // A new trade phase.
+        *collected = 0;
     }
-    for (entity, offer) in &new_offers {
-        inbox.log.push(format!("📜 {}", proposal_line(offer)));
-        if offer.can_accept(human) {
-            inbox.push(InboxItem {
-                kind: InboxKind::Proposal(entity),
-                line: proposal_line(offer),
-                priority: PRIORITY_PROPOSAL,
-                speaker: Some(offer.creator),
-                thread: offer.thread,
-            });
+    if round > *collected {
+        let made_in = round.saturating_sub(1);
+        *collected = round;
+        if made_in > 0 {
+            inbox.log.push(format!("── Round {made_in} ──"));
+        }
+        let mut said: Vec<(u32, Entity, &TradeTalk)> = all_talk
+            .iter()
+            .filter(|(_, t)| t.round == made_in && made_in > 0)
+            .map(|(e, t)| (t.said_at, e, t))
+            .collect();
+        said.sort_by_key(|(at, e, _)| (*at, *e));
+        for (_, entity, t) in said {
+            inbox.log.push(format!("💬 {}", t.line()));
+            let thread = t.thread.unwrap_or(entity);
+            if let Some(priority) = talk_priority(t, human, hand)
+                && !inbox.muted(t.speaker, thread)
+            {
+                inbox.push(InboxItem {
+                    kind: InboxKind::Talk(entity),
+                    line: t.line(),
+                    priority,
+                    speaker: Some(t.speaker),
+                    thread: Some(thread),
+                });
+            }
+        }
+        let mut proposed: Vec<(Entity, &OpenTradeOffer)> = all_offers
+            .iter()
+            .filter(|(_, o)| o.round == made_in && made_in > 0)
+            .collect();
+        proposed.sort_by_key(|(e, o)| (o.posted_at, *e));
+        for (entity, offer) in proposed {
+            inbox.log.push(format!("📜 {}", proposal_line(offer)));
+            if offer.can_accept(human) {
+                inbox.push(InboxItem {
+                    kind: InboxKind::Proposal(entity),
+                    line: proposal_line(offer),
+                    priority: PRIORITY_PROPOSAL,
+                    speaker: Some(offer.creator),
+                    thread: offer.thread,
+                });
+            }
+        }
+        // Deals of ours that came back: we choose which to keep.
+        for (entity, offer) in &all_offers {
+            if offer.can_confirm(human) && offer.awaiting_since == made_in {
+                inbox.push(InboxItem {
+                    kind: InboxKind::Proposal(entity),
+                    line: proposal_line(offer),
+                    priority: PRIORITY_PROPOSAL,
+                    speaker: offer.accepted_by,
+                    thread: offer.thread,
+                });
+            }
         }
     }
     for (entity, offer) in &changed_offers {
         if offer.creator == human
+            && !offer.awaiting_maker
             && let Some(by) = &offer.accepted_by_name
             && inbox.notified.insert(entity)
         {
@@ -278,6 +319,13 @@ pub struct MyDealsContainer;
 
 #[derive(Component, Default)]
 pub struct TableTickerText;
+
+/// Every other player's statement, to reply to one of them.
+#[derive(Component, Default)]
+pub struct OnTheTableContainer;
+
+#[derive(Component, Default)]
+pub struct OnTheTableTitle;
 
 #[derive(Component, Default)]
 pub struct TableLogContainer;
@@ -367,10 +415,11 @@ pub fn render_inbox_card(
     mut counter: Query<&mut Text, With<InboxCounterText>>,
     mut drawn: Local<u32>,
     talk: Query<&TradeTalk>,
-    offers: Query<&OpenTradeOffer>,
+    offers: Query<(Entity, &OpenTradeOffer)>,
     trade_ui_state: Res<TradeUiState>,
     trade_phase_state: Res<TradePhaseState>,
     hands: Query<&PlayerTradeCards>,
+    human_round: Res<HumanRound>,
 ) {
     if inbox.is_changed() || !added.is_empty() {
         let proposals = inbox.waiting_proposals();
@@ -404,7 +453,8 @@ pub fn render_inbox_card(
         let Some(item) = &inbox.current else {
             text(
                 card,
-                "Nothing waiting for you. Say what you want, or propose a deal.",
+                "Nothing waiting for you this round. Say what you have and want, \
+                 reply to one thing at the table, then End round [Space].",
                 15.0,
                 CARD_DIM,
             );
@@ -413,7 +463,7 @@ pub fn render_inbox_card(
         if !inbox.current_live {
             let gone = match item.kind {
                 InboxKind::Proposal(e) => match offers.get(e) {
-                    Ok(o) if o.accepted_by == Some(human) => {
+                    Ok((_, o)) if o.accepted_by == Some(human) => {
                         "You accepted. Choose the cards to settle it."
                     }
                     _ => "This proposal is off the table.",
@@ -476,8 +526,24 @@ pub fn render_inbox_card(
                     }
                 }
                 let is_decline = matches!(t.kind, TalkKind::Decline(_));
+                let blocked = human_round.blocks(Some(t.speaker));
+                if blocked {
+                    text(
+                        card,
+                        "You have used your one reply this round.",
+                        13.0,
+                        CARD_DIM,
+                    );
+                } else if human_round.costs_reply(Some(t.speaker)) {
+                    text(
+                        card,
+                        "Replying or proposing uses your one reply this round.",
+                        13.0,
+                        CARD_DIM,
+                    );
+                }
                 button_row(card, |row| {
-                    if is_decline || !trading {
+                    if is_decline || !trading || blocked {
                         small_button(
                             row,
                             &label(InboxAction::Next, "OK"),
@@ -531,36 +597,49 @@ pub fn render_inbox_card(
                 });
             }
             InboxKind::Proposal(entity) => {
-                let Ok(offer) = offers.get(entity) else {
+                let Ok((_, offer)) = offers.get(entity) else {
                     return;
                 };
-                text(
-                    card,
-                    format!("{} proposes a deal to you", offer.creator_name),
-                    13.0,
-                    CARD_DIM,
-                );
-                text(
-                    card,
+                let confirming = offer.can_confirm(human);
+                let (gets, gets_hidden, gives, gives_hidden) = if confirming {
+                    (
+                        &offer.wanting_guaranteed,
+                        format!(" + {} hidden", offer.wanting_hidden_count),
+                        &offer.offering_guaranteed,
+                        offer.offering_hidden_count,
+                    )
+                } else {
+                    (
+                        &offer.offering_guaranteed,
+                        hidden_text(offer.offering_hidden_count, &offer.offering_claimed),
+                        &offer.wanting_guaranteed,
+                        offer.wanting_hidden_count,
+                    )
+                };
+                let header = if confirming {
                     format!(
-                        "You get: {}{}",
-                        side_text(&offer.offering_guaranteed),
-                        hidden_text(offer.offering_hidden_count, &offer.offering_claimed)
-                    ),
+                        "{} accepted your proposal, but you can't pay for every deal \
+                         accepted of yours. Keep this one?",
+                        offer.accepted_by_name.as_deref().unwrap_or("?")
+                    )
+                } else {
+                    format!("{} proposes a deal to you", offer.creator_name)
+                };
+                text(card, header, 13.0, CARD_DIM);
+                text(
+                    card,
+                    format!("You get: {}{gets_hidden}", side_text(gets)),
                     17.0,
                     Color::srgb(0.6, 0.95, 0.6),
                 );
-                let hidden = if offer.wanting_hidden_count > 0 {
-                    format!(
-                        " + {} hidden card(s) of your choice",
-                        offer.wanting_hidden_count
-                    )
+                let hidden = if gives_hidden > 0 {
+                    format!(" + {gives_hidden} hidden card(s) of your choice")
                 } else {
                     String::new()
                 };
                 text(
                     card,
-                    format!("You give: {}{hidden}", side_text(&offer.wanting_guaranteed)),
+                    format!("You give: {}{hidden}", side_text(gives)),
                     17.0,
                     Color::srgb(0.95, 0.7, 0.45),
                 );
@@ -571,18 +650,41 @@ pub fn render_inbox_card(
                         card,
                         describe_outcome(
                             &holdings,
-                            &offer.wanting_guaranteed,
-                            offer.wanting_hidden_count,
-                            &offer.offering_guaranteed,
-                            offer.offering_hidden_count,
+                            gives,
+                            gives_hidden,
+                            gets,
+                            if confirming {
+                                offer.wanting_hidden_count
+                            } else {
+                                offer.offering_hidden_count
+                            },
                         ),
                         14.0,
                         CARD_VALUE,
                     );
                 }
-                let blocked = hand.and_then(|hand| why_cannot_accept(hand, offer));
+                let accepted = offer.accept_requested;
+                let blocked = if accepted {
+                    None
+                } else {
+                    hand.and_then(|hand| why_cannot_accept_now(hand, human, entity, offers))
+                };
                 if let Some(reason) = &blocked {
                     text(card, reason.clone(), 14.0, Color::srgb(1.0, 0.45, 0.4));
+                } else if accepted {
+                    text(
+                        card,
+                        "You accept it: it binds when the round ends.",
+                        14.0,
+                        Color::srgb(0.6, 0.95, 0.6),
+                    );
+                } else {
+                    text(
+                        card,
+                        "Accepting binds when the round ends. Not answering lets it lapse.",
+                        12.0,
+                        CARD_DIM,
+                    );
                 }
                 button_row(card, |row| {
                     small_button(
@@ -594,27 +696,40 @@ pub fn render_inbox_card(
                             DeclineOfferButton { offer: entity },
                         ),
                     );
-                    small_button(
-                        row,
-                        &label(InboxAction::Counter, "Counter"),
-                        CREATE_OFFER_PALETTE,
-                        (
-                            InboxButton(InboxAction::Counter),
-                            ProposalActionButton {
-                                offer: entity,
-                                action: ProposalAction::Counter,
-                            },
-                        ),
-                    );
-                    if blocked.is_none() {
+                    if !confirming {
                         small_button(
                             row,
-                            &label(InboxAction::Accept, "Accept"),
+                            &label(InboxAction::Counter, "Counter"),
+                            CREATE_OFFER_PALETTE,
+                            (
+                                InboxButton(InboxAction::Counter),
+                                ProposalActionButton {
+                                    offer: entity,
+                                    action: ProposalAction::Counter,
+                                },
+                            ),
+                        );
+                    }
+                    if blocked.is_none() && !accepted {
+                        small_button(
+                            row,
+                            &label(
+                                InboxAction::Accept,
+                                if confirming { "Keep it" } else { "Accept" },
+                            ),
                             ACCEPT_OFFER_PALETTE,
                             (
                                 InboxButton(InboxAction::Accept),
                                 AcceptOfferButton { offer: entity },
                             ),
+                        );
+                    }
+                    if accepted {
+                        small_button(
+                            row,
+                            &label(InboxAction::Next, "Next"),
+                            CREATE_OFFER_PALETTE,
+                            InboxButton(InboxAction::Next),
                         );
                     }
                 });
@@ -625,9 +740,21 @@ pub fn render_inbox_card(
 
 /// Why `hand` can't take `offer`, or `None` when it can: the named cards it
 /// asks for, or enough cards in all.
+#[cfg(test)]
 pub(crate) fn why_cannot_accept(hand: &PlayerTradeCards, offer: &OpenTradeOffer) -> Option<String> {
-    let mut short: Vec<String> = offer
-        .wanting_guaranteed
+    why_cannot_pay(
+        hand,
+        &crate::civilization::concepts::trade::DealPayment::acceptor_side(offer),
+    )
+}
+
+/// Why `hand` can't pay `side` of a deal, or `None` when it can.
+pub(crate) fn why_cannot_pay(
+    hand: &PlayerTradeCards,
+    side: &crate::civilization::concepts::trade::DealPayment,
+) -> Option<String> {
+    let mut short: Vec<String> = side
+        .named
         .iter()
         .filter_map(|(card, n)| {
             let have = hand.number_of_cards_for_trade_card(*card);
@@ -641,8 +768,8 @@ pub(crate) fn why_cannot_accept(hand: &PlayerTradeCards, offer: &OpenTradeOffer)
             short.join(", ")
         ));
     }
-    let needed = offer.wanting_guaranteed.values().sum::<usize>() + offer.wanting_hidden_count;
-    let have = hand.number_of_trade_cards();
+    let needed = side.total();
+    let have = hand.number_of_tradeable_cards();
     (have < needed)
         .then(|| format!("You can't accept: it asks for {needed} cards and you hold {have}."))
 }
@@ -657,7 +784,6 @@ pub fn handle_inbox_buttons(
     buttons: Query<&InboxButton>,
     mut inbox: ResMut<TradeInbox>,
     trade_ui_state: Res<TradeUiState>,
-    trade_phase_state: Res<TradePhaseState>,
     names: Query<&Name>,
     talk: Query<&TradeTalk>,
     offers: Query<&OpenTradeOffer>,
@@ -671,8 +797,6 @@ pub fn handle_inbox_buttons(
             continue;
         };
         match action {
-            // Accepting leaves the card up; it turns into "settle it".
-            InboxAction::Accept => continue,
             InboxAction::Dismiss => {
                 if let Some(thread) = item.thread {
                     inbox.mute_thread(thread);
@@ -694,15 +818,17 @@ pub fn handle_inbox_buttons(
                     commands.spawn(
                         TradeTalk::new(human, name, TalkKind::Decline(None))
                             .to(t.speaker, t.speaker_name.clone())
-                            .in_thread(item.thread)
-                            .at(trade_phase_state.countdown_seconds),
+                            .in_thread(item.thread),
                     );
                     if let Some(thread) = item.thread {
                         inbox.mute_thread(thread);
                     }
                 }
             }
-            InboxAction::Reply
+            // Accept: said yes, it binds when the round ends ("Your deals" can
+            // take it back); on to the next card.
+            InboxAction::Accept
+            | InboxAction::Reply
             | InboxAction::Propose
             | InboxAction::Counter
             | InboxAction::Next => {}
@@ -787,6 +913,113 @@ pub fn handle_table_log_toggle(
     }
 }
 
+/// What the others have told the table, newest statement of each, with
+/// Reply and Propose: answering one of them is the round's one reply.
+#[allow(clippy::too_many_arguments)]
+pub fn render_on_the_table(
+    mut commands: Commands,
+    trade_ui_state: Res<TradeUiState>,
+    rounds: Option<Res<TradeRounds>>,
+    human_round: Res<HumanRound>,
+    trade_phase_state: Res<TradePhaseState>,
+    container: Query<Entity, With<OnTheTableContainer>>,
+    mut title: Query<&mut Text, With<OnTheTableTitle>>,
+    added: Query<(), Added<OnTheTableContainer>>,
+    talk: Query<(Entity, &TradeTalk)>,
+    at_table: Query<(), With<CanTrade>>,
+) {
+    let (Some(human), Some(rounds), Ok(container)) =
+        (trade_ui_state.human_player, rounds, container.single())
+    else {
+        return;
+    };
+    if added.is_empty() && !rounds.is_changed() && !human_round.is_changed() {
+        return;
+    }
+    let title_line = if human_round.reply_used {
+        "On the table (you have used your reply this round)"
+    } else {
+        "On the table: reply to one of them this round"
+    };
+    for mut t in &mut title {
+        if t.0 != title_line {
+            t.0 = title_line.to_string();
+        }
+    }
+    let mut newest: HashMap<Entity, (Entity, &TradeTalk)> = HashMap::default();
+    for (e, t) in &talk {
+        if !is_statement(t) || t.speaker == human || !at_table.contains(t.speaker) {
+            continue;
+        }
+        if !rounds.seen(t.round, t.speaker, human) {
+            continue;
+        }
+        let keep = newest
+            .get(&t.speaker)
+            .is_none_or(|(_, old)| old.said_at < t.said_at);
+        if keep {
+            newest.insert(t.speaker, (e, t));
+        }
+    }
+    let mut lines: Vec<(Entity, &TradeTalk)> = newest.into_values().collect();
+    lines.sort_by(|a, b| a.1.speaker_name.cmp(&b.1.speaker_name));
+    let trading = !trade_phase_state.human_done;
+    commands.entity(container).despawn_related::<Children>();
+    commands.entity(container).with_children(|parent| {
+        if lines.is_empty() {
+            text(
+                parent,
+                "Nobody has said anything yet: statements show up when the round ends.",
+                12.0,
+                CARD_DIM,
+            );
+        }
+        for (entity, t) in lines {
+            parent
+                .spawn(Node {
+                    width: Val::Percent(100.0),
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    ..Default::default()
+                })
+                .with_children(|row| {
+                    row.spawn((
+                        Text::new(t.line()),
+                        TextFont {
+                            font_size: FontSize::Px(12.0),
+                            ..Default::default()
+                        },
+                        TextColor(CARD_TEXT),
+                        Node {
+                            flex_grow: 1.0,
+                            ..Default::default()
+                        },
+                    ));
+                    if trading && !human_round.blocks(Some(t.speaker)) {
+                        small_button(
+                            row,
+                            "Reply",
+                            CREATE_OFFER_PALETTE,
+                            TalkLineButton {
+                                talk: entity,
+                                action: LineAction::Reply,
+                            },
+                        );
+                        small_button(
+                            row,
+                            "Propose",
+                            ACCEPT_OFFER_PALETTE,
+                            TalkLineButton {
+                                talk: entity,
+                                action: LineAction::Propose,
+                            },
+                        );
+                    }
+                });
+        }
+    });
+}
+
 /// Your own business at the table: what you said you want, and each
 /// proposal you have out with where it stands.
 pub fn render_my_deals(
@@ -800,19 +1033,34 @@ pub fn render_my_deals(
     offers: Query<(Entity, &OpenTradeOffer)>,
     talk: Query<&TradeTalk>,
     trade_phase_state: Res<TradePhaseState>,
+    rounds: Option<Res<TradeRounds>>,
 ) {
     let left = removed_offers.read().count() > 0;
-    if added.is_empty() && changed_offers.is_empty() && new_talk.is_empty() && !left {
+    let round_changed = rounds.as_ref().is_some_and(DetectChanges::is_changed);
+    if added.is_empty()
+        && changed_offers.is_empty()
+        && new_talk.is_empty()
+        && !left
+        && !round_changed
+    {
         return;
     }
+    let current_round = rounds.map_or(0, |r| r.round);
     let (Some(human), Ok(container)) = (trade_ui_state.human_player, container.single()) else {
         return;
     };
+    // The newest statement: one said this round replaces the old one when
+    // the round ends.
     let want = talk
         .iter()
-        .filter(|t| t.speaker == human && t.live && matches!(t.kind, TalkKind::Want(_)))
-        .min_by_key(|t| t.said_at)
+        .filter(|t| t.speaker == human && t.live && is_statement(t))
+        .max_by_key(|t| t.said_at)
         .map(TradeTalk::line);
+    let mut accepting: Vec<(Entity, &OpenTradeOffer)> = offers
+        .iter()
+        .filter(|(_, o)| o.accept_requested && o.creator != human)
+        .collect();
+    accepting.sort_by_key(|(e, _)| *e);
     let mut mine: Vec<(Entity, &OpenTradeOffer)> = offers
         .iter()
         .filter(|(_, o)| o.creator == human && !(o.withdrawn && o.accepted_by.is_none()))
@@ -830,12 +1078,56 @@ pub fn render_my_deals(
                 12.0,
                 CARD_DIM,
             ),
-            None => text(parent, "You have not said what you want.", 12.0, CARD_DIM),
+            None => text(
+                parent,
+                "You have not told the table what you have or want: 💬 Say…",
+                12.0,
+                CARD_DIM,
+            ),
+        }
+        for (entity, offer) in accepting {
+            parent
+                .spawn(Node {
+                    width: Val::Percent(100.0),
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    ..Default::default()
+                })
+                .with_children(|row| {
+                    row.spawn((
+                        Text::new(format!(
+                            "✔ You accept {}'s: you get {} for {} (binds at round end)",
+                            offer.creator_name,
+                            side_text(&offer.offering_guaranteed),
+                            side_text(&offer.wanting_guaranteed),
+                        )),
+                        TextFont {
+                            font_size: FontSize::Px(12.0),
+                            ..Default::default()
+                        },
+                        TextColor(Color::srgb(0.6, 0.95, 0.6)),
+                        Node {
+                            flex_grow: 1.0,
+                            ..Default::default()
+                        },
+                    ));
+                    small_button(
+                        row,
+                        "Undo",
+                        DONE_TRADING_PALETTE,
+                        AcceptOfferButton { offer: entity },
+                    );
+                });
         }
         for (entity, offer) in mine {
-            let status = match &offer.accepted_by_name {
-                Some(by) => format!("accepted by {by}: settle it"),
-                None => "waiting".to_string(),
+            let status = match (&offer.accepted_by_name, offer.awaiting_maker) {
+                (Some(by), true) if offer.accept_requested => {
+                    format!("accepted by {by}: you keep it")
+                }
+                (Some(by), true) => format!("accepted by {by}: keep it or let it lapse"),
+                (Some(by), false) => format!("accepted by {by}: settle it"),
+                (None, _) if offer.round >= current_round => "sent when the round ends".to_string(),
+                (None, _) => "waiting for an answer this round".to_string(),
             };
             parent
                 .spawn(Node {
@@ -862,7 +1154,18 @@ pub fn render_my_deals(
                             ..Default::default()
                         },
                     ));
-                    if offer.accepted_by.is_none() && !trade_phase_state.human_done {
+                    if offer.awaiting_maker && !trade_phase_state.human_done {
+                        small_button(
+                            row,
+                            if offer.accept_requested {
+                                "Undo"
+                            } else {
+                                "Keep it"
+                            },
+                            ACCEPT_OFFER_PALETTE,
+                            AcceptOfferButton { offer: entity },
+                        );
+                    } else if offer.accepted_by.is_none() && !trade_phase_state.human_done {
                         small_button(
                             row,
                             "Withdraw",
@@ -996,10 +1299,13 @@ mod tests {
             app.add_message::<ButtonActivated>()
                 .init_resource::<TradeInbox>()
                 .init_resource::<TradePhaseState>()
+                .init_resource::<HumanRound>()
+                .init_resource::<TradeRounds>()
                 .add_systems(
                     Update,
                     (collect_inbox, handle_inbox_buttons, render_inbox_card).chain(),
                 );
+            app.world_mut().resource_mut::<TradeRounds>().start();
             let mut hand = PlayerTradeCards::default();
             hand.add_trade_cards(TradeCard::Hides, 2);
             let human = app.world_mut().spawn((IsHuman, CanTrade, hand)).id();
@@ -1009,6 +1315,13 @@ mod tests {
             });
             app.world_mut().spawn((InboxCardContainer, Node::default()));
             (app, human, ai)
+        }
+
+        /// The next round opens: what was said in the last one is seen.
+        fn next_round(app: &mut App) {
+            app.world_mut().resource_mut::<TradeRounds>().round += 1;
+            app.update();
+            app.update();
         }
 
         fn buttons(app: &mut App) -> Vec<(Entity, InboxAction)> {
@@ -1027,45 +1340,32 @@ mod tests {
             app.update();
         }
 
-        /// A want arrives, then a proposal: the want is on the card and
-        /// stays there; the proposal comes next.
+        /// A want and a proposal made in round 1 show up when round 2
+        /// opens: the proposal first, the want waits behind it.
         #[test]
         fn one_card_at_a_time() {
             let (mut app, human, ai) = app();
-            let want = app
-                .world_mut()
-                .spawn(TradeTalk::new(
-                    ai,
-                    "Illyria",
-                    TalkKind::Want(vec![TradeCard::Hides]),
-                ))
-                .id();
+            let mut said = TradeTalk::new(ai, "Illyria", TalkKind::Want(vec![TradeCard::Hides]));
+            said.round = 1;
+            let want = app.world_mut().spawn(said).id();
             app.update();
-            app.update();
+            assert!(
+                app.world().resource::<TradeInbox>().current.is_none(),
+                "not seen before the round ends"
+            );
             let mut offer = OpenTradeOffer::new(ai, "Illyria", Some(human), Some("Me".into()));
             offer.offering_guaranteed = HashMap::from([(TradeCard::Oil, 2)]);
             offer.wanting_guaranteed = HashMap::from([(TradeCard::Hides, 2)]);
+            offer.round = 1;
             let offer = app.world_mut().spawn(offer).id();
-            app.update();
-            app.update();
+            next_round(&mut app);
 
-            let inbox = app.world().resource::<TradeInbox>();
-            assert_eq!(inbox.current.as_ref().unwrap().kind, InboxKind::Talk(want));
-            assert_eq!(inbox.waiting_proposals(), 1);
-            assert!(
-                buttons(&mut app)
-                    .iter()
-                    .any(|(_, a)| *a == InboxAction::Dismiss)
-            );
-
-            // Dismissing the want brings up the proposal.
-            press(&mut app, InboxAction::Dismiss);
             let inbox = app.world().resource::<TradeInbox>();
             assert_eq!(
                 inbox.current.as_ref().unwrap().kind,
                 InboxKind::Proposal(offer)
             );
-            assert!(inbox.muted_threads.contains(&want));
+            assert_eq!(inbox.queue.len(), 1);
             assert!(
                 buttons(&mut app)
                     .iter()
@@ -1085,7 +1385,14 @@ mod tests {
                 [InboxAction::Next]
             );
             press(&mut app, InboxAction::Next);
-            assert!(app.world().resource::<TradeInbox>().current.is_none());
+            let inbox = app.world().resource::<TradeInbox>();
+            assert_eq!(inbox.current.as_ref().unwrap().kind, InboxKind::Talk(want));
+
+            // Dismissing the want mutes its conversation.
+            press(&mut app, InboxAction::Dismiss);
+            let inbox = app.world().resource::<TradeInbox>();
+            assert!(inbox.current.is_none());
+            assert!(inbox.muted_threads.contains(&want));
         }
     }
 }

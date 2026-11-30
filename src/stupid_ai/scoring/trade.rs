@@ -32,14 +32,11 @@ pub fn offer_creation_chance(w: &Weights) -> f32 {
     (0.25 + 0.75 * w.trade_drive).clamp(0.0, 1.0)
 }
 
-/// Trade-phase countdown value below which this AI stops trading. The phase counts
-/// down from 90; a higher threshold = stops sooner. Eager traders keep going.
-/// AIs post offers once a second, so even the most reluctant stays for a few
-/// rounds of offers (it used to leave after 2s, before the first one).
-pub fn stop_trading_threshold(w: &Weights) -> f32 {
-    // trade_drive 1.0 -> 74 (trade for ~16s)
-    // trade_drive 0.0 -> 86 (stay ~4s)
-    86.0 - 12.0 * w.trade_drive
+/// The trade round from which this AI leaves once it has nothing more to do
+/// (no calamity to pass on, nothing waiting on it). Eager traders stay longer.
+pub fn stop_trading_round(w: &Weights) -> u32 {
+    // trade_drive 0.0 -> round 3, 1.0 -> round 7
+    3 + (4.0 * w.trade_drive.clamp(0.0, 1.0)).round() as u32
 }
 
 // ── Bluffing and trust (rule 28.3) ───────────────────────────────────────

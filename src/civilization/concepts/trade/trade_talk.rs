@@ -36,9 +36,11 @@ pub struct TradeTalk {
     /// The Want this answers, if any.
     pub thread: Option<Entity>,
     pub kind: TalkKind,
-    /// Trade countdown when it was said, in tenths of a second.
+    /// Its place at the table: later lines have higher numbers.
     pub said_at: u32,
-    /// A Want stops counting once its speaker says a newer one.
+    /// The trade round it was said in.
+    pub round: u32,
+    /// A statement stops counting once its speaker says a newer one.
     pub live: bool,
 }
 
@@ -52,6 +54,7 @@ impl TradeTalk {
             thread: None,
             kind,
             said_at: 0,
+            round: 0,
             live: true,
         }
     }
@@ -64,11 +67,6 @@ impl TradeTalk {
 
     pub fn in_thread(mut self, thread: Option<Entity>) -> Self {
         self.thread = thread;
-        self
-    }
-
-    pub fn at(mut self, countdown: f32) -> Self {
-        self.said_at = (countdown.max(0.0) * 10.0) as u32;
         self
     }
 
@@ -369,11 +367,9 @@ impl TalkDraft {
 // ── Systems ────────────────────────────────────────────────────────────────
 
 use crate::civilization::concepts::trade::trade_components::{CanTrade, OpenTradeOffer};
-use crate::civilization::concepts::trade::trade_resources::TradePhaseState;
 use crate::stupid_ai::{IsHuman, Personality, offer_creation_chance};
-use bevy::prelude::{Commands, Local, Name, Query, Res, With, Without, debug};
+use bevy::prelude::{Commands, Local, Name, Query, With, Without, debug};
 use rand::RngExt;
-use rand::seq::SliceRandom;
 
 /// Talk kept on the table; older statements are swept away.
 const MAX_TALK: usize = 80;
@@ -397,9 +393,10 @@ pub fn withdraw_unfulfillable_proposals(
                 .all(|(card, n)| hand.number_of_cards_for_trade_card(*card) >= *n)
                 && hand.number_of_tradeable_cards() >= offer.total_offering()
         });
-        let addressee_there = offer.target.is_some_and(|t| at_table.contains(t));
-        if !can_pay || !addressee_there {
-            offer.withdrawn = true;
+        let both_there =
+            at_table.contains(offer.creator) && offer.target.is_some_and(|t| at_table.contains(t));
+        if !can_pay || !both_there {
+            offer.withdraw();
         }
     }
 }
@@ -420,23 +417,33 @@ pub fn log_new_talk(talk: Query<&TradeTalk, bevy::prelude::Added<TradeTalk>>) {
     }
 }
 
-/// Keep the table readable: only the latest `MAX_TALK` statements stay.
+/// Keep the table readable: only the latest `MAX_TALK` lines stay. A
+/// player's standing statement to the table always does.
 pub fn prune_old_talk(mut commands: Commands, talk: Query<(Entity, &TradeTalk)>) {
     let count = talk.iter().len();
     if count <= MAX_TALK {
         return;
     }
-    let mut by_age: Vec<(Entity, u32)> = talk.iter().map(|(e, t)| (e, t.said_at)).collect();
-    // The countdown runs down, so the oldest were said at the highest values.
-    by_age.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+    let mut by_age: Vec<(Entity, u32)> = talk
+        .iter()
+        .filter(|(_, t)| !(t.live && t.to.is_none()))
+        .map(|(e, t)| (e, t.said_at))
+        .collect();
+    // The oldest were said first: the lowest numbers.
+    by_age.sort_by_key(|(_, at)| *at);
     for (entity, _) in by_age.into_iter().take(count - MAX_TALK) {
         commands.entity(entity).despawn();
     }
 }
 
-/// AIs talk once a second: each says what it wants (again, when its hand
-/// changed), and some answer one Want they can serve with what they have and
-/// what they want back. Eager traders answer more often.
+/// Players who have used their one reply this round (see
+/// docs/trade-dialog-design.md, step 5). Filled while the AIs plan.
+#[derive(bevy::prelude::Resource, Default)]
+pub struct RepliesUsed(pub HashSet<Entity>);
+
+/// Each round an AI says what it wants when that changed (its statement),
+/// and, if it has not spent its reply on a proposal, may answer one want at
+/// the table it can serve with what it has. Eager traders answer more often.
 pub fn ai_trade_talk(
     mut commands: Commands,
     ai_players: Query<
@@ -444,19 +451,11 @@ pub fn ai_trade_talk(
         (With<CanTrade>, Without<IsHuman>),
     >,
     traders: Query<(), With<CanTrade>>,
-    mut talk: Query<(Entity, &mut TradeTalk)>,
-    trade_phase_state: Res<TradePhaseState>,
-    mut timer: Local<f32>,
+    talk: Query<(Entity, &TradeTalk)>,
+    mut replies: bevy::prelude::ResMut<RepliesUsed>,
     mut answered: Local<HashSet<(Entity, Entity)>>,
 ) {
-    // Table time: slower while a human is trading, stopped while paused.
-    *timer += trade_phase_state.table_delta;
-    if *timer < 1.0 {
-        return;
-    }
-    *timer = 0.0;
-    let now = trade_phase_state.countdown_seconds;
-    // A new phase starts at the full countdown: forget last phase's answers.
+    // A new phase starts with an empty table: forget last phase's answers.
     if talk.is_empty() {
         answered.clear();
     }
@@ -471,30 +470,24 @@ pub fn ai_trade_talk(
         })
         .collect();
 
-    // Who gets to speak first varies, as the round may be capped.
-    let mut order: Vec<_> = ai_players.iter().collect();
-    order.shuffle(&mut rng);
-    let budget = trade_phase_state.ai_budget(true);
-    let mut said = 0;
-    for (me, name, hand, personality) in order {
-        if said >= budget {
-            break;
-        }
+    for (me, name, hand, personality) in &ai_players {
         let wants = cards_to_want(hand, 2);
-        let current = live_wants.iter().find(|(_, speaker, _, _)| *speaker == me);
+        let current = live_wants
+            .iter()
+            .filter(|(_, speaker, _, _)| *speaker == me)
+            .max_by_key(|(e, _, _, _)| talk.get(*e).map_or(0, |(_, t)| t.said_at));
         if !wants.is_empty() && current.is_none_or(|(_, _, _, cards)| *cards != wants) {
-            said += 1;
-            for (_, mut t) in &mut talk {
-                if t.speaker == me && matches!(t.kind, TalkKind::Want(_)) {
-                    t.live = false;
-                }
-            }
             debug!("{name} wants {wants:?}");
-            commands
-                .spawn(TradeTalk::new(me, name.to_string(), TalkKind::Want(wants.clone())).at(now));
+            commands.spawn(TradeTalk::new(
+                me,
+                name.to_string(),
+                TalkKind::Want(wants.clone()),
+            ));
         }
 
-        if rng.random::<f32>() > offer_creation_chance(&personality.weights) {
+        if replies.0.contains(&me)
+            || rng.random::<f32>() > offer_creation_chance(&personality.weights)
+        {
             continue;
         }
         let answer = live_wants
@@ -506,11 +499,8 @@ pub fn ai_trade_talk(
                 let have = cards_to_offer(hand, cards, &wants);
                 (!have.is_empty()).then(|| (*want_talk, *speaker, speaker_name.clone(), have))
             });
-        if said >= budget {
-            continue;
-        }
         if let Some((want_talk, speaker, speaker_name, have)) = answer {
-            said += 1;
+            replies.0.insert(me);
             answered.insert((me, want_talk));
             commands.spawn(
                 TradeTalk::new(
@@ -522,8 +512,7 @@ pub fn ai_trade_talk(
                     },
                 )
                 .to(speaker, speaker_name)
-                .in_thread(Some(want_talk))
-                .at(now),
+                .in_thread(Some(want_talk)),
             );
         }
     }

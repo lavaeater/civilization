@@ -248,14 +248,17 @@ pub fn render_composer_body(
     hands: Query<Ref<PlayerTradeCards>, With<IsHuman>>,
     traders: Query<(Entity, &Name), With<CanTrade>>,
     mut seen_traders: Local<Vec<Entity>>,
+    human_round: Res<crate::civilization::concepts::trade::HumanRound>,
 ) {
     let Ok(body) = body.single() else {
         return;
     };
     let human = trade_ui_state.human_player;
+    // With the round's reply used, only those who sent you something.
     let mut partners: Vec<(Entity, String)> = traders
         .iter()
         .filter(|(e, _)| Some(*e) != human)
+        .filter(|(e, _)| !human_round.blocks(Some(*e)))
         .map(|(e, n)| (e, n.to_string()))
         .collect();
     partners.sort_by(|a, b| a.1.cmp(&b.1));
@@ -270,7 +273,12 @@ pub fn render_composer_body(
         return;
     };
     let at_table: Vec<Entity> = partners.iter().map(|(e, _)| *e).collect();
-    if !state.is_changed() && added.is_empty() && !hand.is_changed() && *seen_traders == at_table {
+    if !state.is_changed()
+        && added.is_empty()
+        && !hand.is_changed()
+        && !human_round.is_changed()
+        && *seen_traders == at_table
+    {
         return;
     }
     *seen_traders = at_table;
@@ -292,17 +300,34 @@ pub fn render_composer_body(
             row(body, |row| {
                 text(row, "To:", 15.0, LABEL);
                 for (player, name) in &partners {
+                    let label = if human_round.free.contains(player) {
+                        format!("{name} ↩")
+                    } else {
+                        name.clone()
+                    };
                     pill(
                         row,
-                        name,
+                        &label,
                         state.target == Some(*player),
                         ComposerAction::Target(*player),
                     );
                 }
                 if partners.is_empty() {
-                    text(row, "nobody is left at the table", 14.0, HINT);
+                    text(row, "nobody you can propose to this round", 14.0, HINT);
                 }
             });
+            text(
+                body,
+                if human_round.reply_used {
+                    "↩ sent you something this round: answering them is free. \
+                     You have used your one reply."
+                } else {
+                    "↩ sent you something this round: answering them is free. \
+                     A proposal to anyone else is your one reply."
+                },
+                12.0,
+                HINT,
+            );
 
             // The deal, as it will read to them (in your words).
             body.spawn((

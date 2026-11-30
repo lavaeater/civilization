@@ -140,11 +140,18 @@ Trade increments:
   it (docs/trade-dialog-design.md).
 - [x] **T4** — `POST /trade/settle {faction?,id,cards}` → `settle_creator` /
   `settle_acceptor`; the existing `finalize_settled_open_offers` does the exchange.
+- [x] **T5** — trade in rounds (docs/trade-dialog-design.md, step 5):
+  `POST /trade/end_round {faction?}` ends the agent's round; `/trade/accept` now
+  says yes (`OpenTradeOffer::request_accept`) and the deal binds when the round
+  ends; `/trade/stop` leaves when the round ends. `GET /trade` shows
+  `trade_round`, and only offers made in earlier rounds (or by the agent). A round
+  waits `REMOTE_ROUND_SECONDS` for agents before ending without them.
 
 Card names are the `TradeCard` display names (e.g. `Ochre`, `Iron`). Offer ids are
 the stringified entity bits returned by `GET /trade`. A full trade is: creator
-`POST /trade/offer` → acceptor `GET /trade` (see `can_accept`) → `POST /trade/accept`
-→ both `POST /trade/settle` with their actual cards → cards exchanged automatically.
+`POST /trade/offer`, `POST /trade/end_round` → next round: acceptor `GET /trade` (see
+`can_accept`) → `POST /trade/accept`, `POST /trade/end_round` → both `POST /trade/settle`
+with their actual cards → cards exchanged automatically.
 
 Buying civ cards is still deferred (needs cost/payment computation); only
 `DoneAcquiringCards` is wired so that phase doesn't stall.

@@ -359,8 +359,19 @@ pub struct OpenTradeOffer {
     pub creator_actual_cards: Option<HashMap<TradeCard, usize>>,
     /// Settlement: actual cards chosen by acceptor
     pub acceptor_actual_cards: Option<HashMap<TradeCard, usize>>,
-    /// Trade countdown when the offer went up, in tenths of a second.
+    /// Its place at the table: later proposals have higher numbers.
     pub posted_at: u32,
+    /// The trade round it was made in; its addressee answers it the round
+    /// after, or it lapses.
+    pub round: u32,
+    /// Said yes to this round: by the addressee, or by the maker confirming a
+    /// deal that came back to them. Weighed when the round ends.
+    pub accept_requested: bool,
+    /// Accepted, but its maker couldn't pay for everything accepted of theirs:
+    /// they confirm it, or not, in the next round.
+    pub awaiting_maker: bool,
+    /// The round it came back to its maker in.
+    pub awaiting_since: u32,
 }
 
 impl OpenTradeOffer {
@@ -387,7 +398,40 @@ impl OpenTradeOffer {
             creator_actual_cards: None,
             acceptor_actual_cards: None,
             posted_at: 0,
+            round: 0,
+            accept_requested: false,
+            awaiting_maker: false,
+            awaiting_since: 0,
         }
+    }
+
+    /// Off the table, and no longer anybody's deal.
+    pub fn withdraw(&mut self) {
+        self.withdrawn = true;
+        self.accepted_by = None;
+        self.accepted_by_name = None;
+        self.awaiting_maker = false;
+        self.accept_requested = false;
+    }
+
+    /// Whether `player` is its maker, asked to confirm a deal that came back.
+    pub fn can_confirm(&self, player: Entity) -> bool {
+        self.awaiting_maker && !self.withdrawn && self.creator == player
+    }
+
+    /// Say yes to it this round (see [`Self::accept_requested`]): as its
+    /// addressee, or as its maker confirming. False when `player` can't.
+    pub fn request_accept(&mut self, player: Entity) -> bool {
+        let ok = self.can_accept(player) || self.can_confirm(player);
+        if ok {
+            self.accept_requested = true;
+        }
+        ok
+    }
+
+    /// The live proposal is still waiting on an answer.
+    pub fn is_open(&self) -> bool {
+        !self.withdrawn && self.accepted_by.is_none()
     }
 
     /// Say what the hidden cards are (rule 28.3: talk, not a promise). Set
@@ -458,7 +502,7 @@ impl OpenTradeOffer {
 
     /// Is this offer in settlement phase?
     pub fn is_settling(&self) -> bool {
-        self.accepted_by.is_some() && !self.is_settled()
+        self.accepted_by.is_some() && !self.awaiting_maker && !self.is_settled()
     }
 
     /// Is this offer fully settled (both parties assigned cards)?
