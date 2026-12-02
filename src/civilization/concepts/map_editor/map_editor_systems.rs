@@ -1,12 +1,12 @@
 use crate::civilization::components::GameCamera;
 use crate::civilization::concepts::map::{Area, Map};
 use crate::civilization::concepts::map_editor::map_editor_components::*;
+use crate::civilization::concepts::map_editor::map_editor_ui_systems::MapEditorUiRoot;
+use crate::civilization::general_systems::one_way_links;
 use crate::loading::TextureAssets;
 use bevy::asset::AssetServer;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use crate::civilization::general_systems::one_way_links;
-use crate::civilization::concepts::map_editor::map_editor_ui_systems::MapEditorUiRoot;
 
 const CLICK_RADIUS: f32 = 30.0;
 const REMOVE_CLICK_RADIUS: f32 = 12.0;
@@ -17,9 +17,7 @@ const MAP_EDITOR_FILE_PATH: &str = "assets/maps/civilization.map.ron";
 pub struct MapEditorMapHandle(pub Handle<Map>);
 
 pub fn load_map_editor_handle(mut commands: Commands, asset_server: Res<AssetServer>) {
-    commands.insert_resource(MapEditorMapHandle(
-        asset_server.load(MAP_EDITOR_ASSET_PATH),
-    ));
+    commands.insert_resource(MapEditorMapHandle(asset_server.load(MAP_EDITOR_ASSET_PATH)));
 }
 
 /// Polls until the map asset is loaded, then spawns one entity per area
@@ -117,7 +115,6 @@ fn one_way_link_count(links: &[(i32, Vec<i32>, Vec<i32>)]) -> usize {
     one_way_links(&land).len() + one_way_links(&sea).len()
 }
 
-
 pub fn draw_map_editor_gizmos(
     mut gizmos: Gizmos,
     state: Res<MapEditorState>,
@@ -154,7 +151,13 @@ pub fn draw_map_editor_gizmos(
             } else {
                 land_color.with_alpha(dim_alpha)
             };
-            draw_fat_arrow(&mut gizmos, from, to, color, connection_lane_offset(ConnectionKind::Land));
+            draw_fat_arrow(
+                &mut gizmos,
+                from,
+                to,
+                color,
+                connection_lane_offset(ConnectionKind::Land),
+            );
         }
         for &target_id in &area.sea_connections {
             let Some(&to) = by_id.get(&target_id) else {
@@ -165,7 +168,13 @@ pub fn draw_map_editor_gizmos(
             } else {
                 sea_color.with_alpha(dim_alpha)
             };
-            draw_fat_arrow(&mut gizmos, from, to, color, connection_lane_offset(ConnectionKind::Sea));
+            draw_fat_arrow(
+                &mut gizmos,
+                from,
+                to,
+                color,
+                connection_lane_offset(ConnectionKind::Sea),
+            );
         }
     }
 
@@ -174,12 +183,18 @@ pub fn draw_map_editor_gizmos(
         gizmos.circle_2d(pos, 18.0, Color::srgb(1.0, 1.0, 0.3));
         for &target_id in &area.land_connections {
             if let Some(&to) = by_id.get(&target_id) {
-                draw_remove_marker(&mut gizmos, connection_midpoint(pos, to, ConnectionKind::Land));
+                draw_remove_marker(
+                    &mut gizmos,
+                    connection_midpoint(pos, to, ConnectionKind::Land),
+                );
             }
         }
         for &target_id in &area.sea_connections {
             if let Some(&to) = by_id.get(&target_id) {
-                draw_remove_marker(&mut gizmos, connection_midpoint(pos, to, ConnectionKind::Sea));
+                draw_remove_marker(
+                    &mut gizmos,
+                    connection_midpoint(pos, to, ConnectionKind::Sea),
+                );
             }
         }
     }
@@ -507,8 +522,7 @@ pub fn save_map_editor(
 
     let map = Map { areas: area_list };
 
-    let Ok(ron_string) = ron::ser::to_string_pretty(&map, ron::ser::PrettyConfig::default())
-    else {
+    let Ok(ron_string) = ron::ser::to_string_pretty(&map, ron::ser::PrettyConfig::default()) else {
         state.status = Some("Save failed: could not serialize map".to_string());
         return;
     };
@@ -586,7 +600,10 @@ pub fn handle_map_editor_camera_controls(
 
 /// Nudges the camera by a fixed step, scaled by current zoom so panning feels
 /// consistent whether zoomed in or out. Used by the on-screen arrow buttons.
-pub fn pan_map_editor_camera(direction: Vec2, camera: &mut Query<(&Projection, &mut Transform), With<GameCamera>>) {
+pub fn pan_map_editor_camera(
+    direction: Vec2,
+    camera: &mut Query<(&Projection, &mut Transform), With<GameCamera>>,
+) {
     let Ok((projection, mut transform)) = camera.single_mut() else {
         return;
     };

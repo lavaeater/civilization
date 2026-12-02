@@ -22,9 +22,10 @@ impl Plugin for StupidAiPlugin {
                     select_stupid_movement.run_if(in_state(GameActivity::Movement)),
                     select_stupid_city_building.run_if(in_state(GameActivity::CityConstruction)),
                     select_stupid_city_elimination.run_if(
-                        in_state(GameActivity::CheckCitySupportAfterRemoveSurplusPopulation).or_else(
-                            in_state(GameActivity::CheckCitySupportAfterResolveCalamities),
-                        ),
+                        in_state(GameActivity::CheckCitySupportAfterRemoveSurplusPopulation)
+                            .or_else(in_state(
+                                GameActivity::CheckCitySupportAfterResolveCalamities,
+                            )),
                     ),
                     select_stupid_trade_move.run_if(in_state(GameActivity::Trade)),
                     select_stupid_civ_card_move

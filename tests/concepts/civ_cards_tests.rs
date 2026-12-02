@@ -466,7 +466,9 @@ fn payment_amounts_are_reset_after_a_human_purchase() {
         .resource_mut::<PaymentState>()
         .chosen
         .insert(TradeCard::Grain, 2);
-    app.world_mut().resource_mut::<PaymentState>().treasury_tokens = 3;
+    app.world_mut()
+        .resource_mut::<PaymentState>()
+        .treasury_tokens = 3;
 
     let mut payment = HashMap::default();
     payment.insert(TradeCard::Grain, 1);

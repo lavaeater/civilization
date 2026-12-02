@@ -42,7 +42,9 @@ fn spawn_player(world: &mut World, name: &str, faction: GameFaction, is_human: b
 /// (area, player) pairs, so tests can assert on them without needing the
 /// (non-`Clone`) message type itself.
 fn drain_move_commands(world: &mut World) -> Vec<(Entity, Entity)> {
-    fn collect(mut reader: MessageReader<MoveTokensFromStockToAreaCommand>) -> Vec<(Entity, Entity)> {
+    fn collect(
+        mut reader: MessageReader<MoveTokensFromStockToAreaCommand>,
+    ) -> Vec<(Entity, Entity)> {
         reader
             .read()
             .map(|cmd| (cmd.area_entity, cmd.player_entity))

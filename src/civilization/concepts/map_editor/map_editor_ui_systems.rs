@@ -3,11 +3,11 @@ use bevy::ui_widgets::Activate;
 use lava_ui_builder::{InteractionPalette, LavaTheme, TextStyle, UIBuilder};
 
 use crate::GameState;
+use crate::civilization::Z_DIALOG;
 use crate::civilization::components::GameCamera;
 use crate::civilization::concepts::map::CameraFocusQueue;
 use crate::civilization::concepts::map_editor::map_editor_components::*;
 use crate::civilization::concepts::map_editor::map_editor_systems::pan_map_editor_camera;
-use crate::civilization::Z_DIALOG;
 
 #[derive(Component, Default)]
 pub struct MapEditorUiRoot;
@@ -135,7 +135,9 @@ pub fn spawn_map_editor_ui(commands: Commands, theme: Res<LavaTheme>) {
             row.add_button_observe(
                 label,
                 move |btn| {
-                    btn.size_px(78.0, 24.0).font_size(10.0).insert(FlagButton(flag));
+                    btn.size_px(78.0, 24.0)
+                        .font_size(10.0)
+                        .insert(FlagButton(flag));
                 },
                 move |_: On<Activate>,
                       state: Res<MapEditorState>,
@@ -155,7 +157,9 @@ pub fn spawn_map_editor_ui(commands: Commands, theme: Res<LavaTheme>) {
             row.add_button_observe(
                 label,
                 move |btn| {
-                    btn.size_px(78.0, 24.0).font_size(10.0).insert(FlagButton(flag));
+                    btn.size_px(78.0, 24.0)
+                        .font_size(10.0)
+                        .insert(FlagButton(flag));
                 },
                 move |_: On<Activate>,
                       state: Res<MapEditorState>,
@@ -269,7 +273,12 @@ pub fn spawn_map_editor_ui(commands: Commands, theme: Res<LavaTheme>) {
     );
     ui.add_row(|row| {
         row.align_items_center().gap_px(6.0);
-        for (label, dir) in [("<", Vec2::NEG_X), ("^", Vec2::Y), ("v", Vec2::NEG_Y), (">", Vec2::X)] {
+        for (label, dir) in [
+            ("<", Vec2::NEG_X),
+            ("^", Vec2::Y),
+            ("v", Vec2::NEG_Y),
+            (">", Vec2::X),
+        ] {
             row.add_button_observe(
                 label,
                 |btn| {
@@ -368,7 +377,11 @@ fn step_area(
     focus.add_focus(position, 0.0, "Map editor: stepped area");
 }
 
-fn adjust_population(state: &Res<MapEditorState>, areas: &mut Query<&mut EditableArea>, delta: i32) {
+fn adjust_population(
+    state: &Res<MapEditorState>,
+    areas: &mut Query<&mut EditableArea>,
+    delta: i32,
+) {
     let Some(entity) = state.current_area else {
         return;
     };
@@ -526,7 +539,12 @@ pub fn update_map_editor_ui(
     if let Ok(mut t) = connections.single_mut() {
         **t = current.map_or_else(
             || "Land: -  Sea: -".to_string(),
-            |a| format!("Land: {:?}  Sea: {:?}", a.land_connections, a.sea_connections),
+            |a| {
+                format!(
+                    "Land: {:?}  Sea: {:?}",
+                    a.land_connections, a.sea_connections
+                )
+            },
         );
     }
     if let Ok(mut t) = status.single_mut() {
@@ -557,7 +575,10 @@ pub fn update_map_editor_ui(
     }
 }
 
-pub fn cleanup_map_editor_ui(mut commands: Commands, ui_root: Query<Entity, With<MapEditorUiRoot>>) {
+pub fn cleanup_map_editor_ui(
+    mut commands: Commands,
+    ui_root: Query<Entity, With<MapEditorUiRoot>>,
+) {
     for entity in &ui_root {
         commands.entity(entity).despawn();
     }

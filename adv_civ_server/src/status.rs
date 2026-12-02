@@ -104,7 +104,10 @@ pub fn exit_delay() -> Option<Duration> {
 
 fn schedule_exit(mut commands: Commands) {
     if let Some(delay) = exit_delay() {
-        info!("Game over — exiting in {}s (EXIT_AFTER_GAME_OVER_SECS)", delay.as_secs());
+        info!(
+            "Game over — exiting in {}s (EXIT_AFTER_GAME_OVER_SECS)",
+            delay.as_secs()
+        );
         commands.insert_resource(ExitAt(Instant::now() + delay));
     }
 }

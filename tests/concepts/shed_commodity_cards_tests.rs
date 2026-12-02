@@ -78,12 +78,18 @@ fn ai_over_limit_breaks_a_singleton_before_touching_a_series() {
         None,
         "the cheapest singleton (Hides) is what gets discarded"
     );
-    assert_eq!(hand.commodity_cards().get(&TradeCard::Iron).copied(), Some(1));
+    assert_eq!(
+        hand.commodity_cards().get(&TradeCard::Iron).copied(),
+        Some(1)
+    );
     assert_eq!(
         hand.commodity_cards().get(&TradeCard::Papyrus).copied(),
         Some(1)
     );
-    assert_eq!(hand.commodity_cards().get(&TradeCard::Salt).copied(), Some(1));
+    assert_eq!(
+        hand.commodity_cards().get(&TradeCard::Salt).copied(),
+        Some(1)
+    );
 
     let piles = world.get_resource::<CivilizationTradeCards>().unwrap();
     assert!(
@@ -111,9 +117,7 @@ fn human_over_limit_is_gated_behind_ui_selection() {
         "the human must still be marked as needing to shed"
     );
     assert!(
-        world
-            .get::<AwaitingCommodityShedSelection>(human)
-            .is_some(),
+        world.get::<AwaitingCommodityShedSelection>(human).is_some(),
         "the human must be gated behind the selection UI"
     );
 
@@ -160,8 +164,14 @@ fn human_confirmed_selection_is_applied() {
 
     assert!(world.get::<NeedsToShedCommodityCards>(human).is_none());
     let hand = world.get::<PlayerTradeCards>(human).unwrap();
-    assert_eq!(hand.commodity_cards().get(&TradeCard::Iron).copied(), Some(2));
-    assert_eq!(hand.commodity_cards().get(&TradeCard::Ochre).copied(), Some(6));
+    assert_eq!(
+        hand.commodity_cards().get(&TradeCard::Iron).copied(),
+        Some(2)
+    );
+    assert_eq!(
+        hand.commodity_cards().get(&TradeCard::Ochre).copied(),
+        Some(6)
+    );
 
     let shed_state = world.get_resource::<CommodityShedSelectionState>().unwrap();
     assert!(

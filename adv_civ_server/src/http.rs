@@ -265,9 +265,10 @@ fn serve(
             }
             ("GET", "/api/health") => respond(request, 200, r#"{"ok":true}"#.into()),
             ("GET", "/api/status") => {
-                let body = status
-                    .lock()
-                    .map_or_else(|_| r#"{"error":"status unavailable"}"#.into(), |s| s.to_json());
+                let body = status.lock().map_or_else(
+                    |_| r#"{"error":"status unavailable"}"#.into(),
+                    |s| s.to_json(),
+                );
                 respond(request, 200, body);
             }
             // Anything else that is a GET: try the static web client.
@@ -362,9 +363,10 @@ fn process_join_requests(
                     "Minted ConnectToken for {} (client id {client_id})",
                     request.name
                 );
-                pending
-                    .0
-                    .insert(client_id, (request.name.clone(), Some(reconnect_token.clone())));
+                pending.0.insert(
+                    client_id,
+                    (request.name.clone(), Some(reconnect_token.clone())),
+                );
                 JoinReply::Ok {
                     token_b64,
                     client_id,

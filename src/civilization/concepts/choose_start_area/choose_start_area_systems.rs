@@ -1,7 +1,7 @@
 use crate::GameActivity;
 use crate::civilization::DebugOptions;
-use crate::civilization::components::GameCamera;
 use crate::civilization::MoveTokensFromStockToAreaCommand;
+use crate::civilization::components::GameCamera;
 use crate::civilization::concepts::choose_start_area::choose_start_area_components::*;
 use crate::civilization::concepts::save_game::LoadingFromSave;
 use crate::stupid_ai::{AgentControlled, IsHuman};

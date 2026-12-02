@@ -1,9 +1,9 @@
 mod acquire_trade_cards;
 mod area_info;
 mod census;
-pub mod chronicle;
 mod check_city_support;
 mod choose_start_area;
+pub mod chronicle;
 mod city_construction;
 mod civ_cards;
 mod conflict;
@@ -24,11 +24,11 @@ mod trade;
 pub use acquire_trade_cards::*;
 pub use area_info::*;
 pub use census::*;
+pub use check_city_support::*;
+pub use choose_start_area::*;
 pub use chronicle::{
     Chronicle, ChronicleFile, ChroniclePlugin, NarrationUiPlugin, create_session_log,
 };
-pub use check_city_support::*;
-pub use choose_start_area::*;
 pub use city_construction::*;
 pub use civ_cards::*;
 pub use conflict::*;

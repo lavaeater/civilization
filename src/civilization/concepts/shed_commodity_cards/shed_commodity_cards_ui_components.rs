@@ -17,7 +17,12 @@ pub struct CommodityShedSelectionState {
 }
 
 impl CommodityShedSelectionState {
-    pub fn populate(&mut self, player: Entity, must_discard: usize, holdings: Vec<(TradeCard, usize)>) {
+    pub fn populate(
+        &mut self,
+        player: Entity,
+        must_discard: usize,
+        holdings: Vec<(TradeCard, usize)>,
+    ) {
         self.player = Some(player);
         self.must_discard = must_discard;
         self.holdings = holdings;

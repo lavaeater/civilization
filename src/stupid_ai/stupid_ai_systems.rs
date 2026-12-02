@@ -117,9 +117,9 @@ pub fn select_stupid_movement(
             // Rule 24.31: Engineering makes a city need 8 attackers, not 7.
             for summary in areas.values_mut() {
                 if let Some(owner) = summary.city_owner
-                    && standings_query
-                        .get(owner)
-                        .is_ok_and(|(_, _, _, c, ..)| c.is_some_and(|c| c.owns(&CivCardName::Engineering)))
+                    && standings_query.get(owner).is_ok_and(|(_, _, _, c, ..)| {
+                        c.is_some_and(|c| c.owns(&CivCardName::Engineering))
+                    })
                 {
                     summary.city_defence = CITY_ATTACK_TOKENS + 1;
                 }
@@ -234,14 +234,18 @@ pub fn select_stupid_movement(
                         let outs: Vec<String> = scored
                             .iter()
                             .filter_map(|(i, sc)| match &available_moves.moves[i] {
-                                GameMove::Movement(m) | GameMove::ShipFerry(m)
+                                GameMove::Movement(m)
+                                | GameMove::ShipFerry(m)
                                 | GameMove::AttackArea(m)
                                     if m.source == *area =>
                                 {
                                     let room = areas.get(&m.target).map_or(-1, |t| {
                                         t.max_population as i64 - (t.my_pop + t.enemy_pop) as i64
                                     });
-                                    Some(format!("->{:?} x{} room {room} = {sc:.2}", m.target, m.max_tokens))
+                                    Some(format!(
+                                        "->{:?} x{} room {room} = {sc:.2}",
+                                        m.target, m.max_tokens
+                                    ))
                                 }
                                 _ => None,
                             })
@@ -837,7 +841,8 @@ pub fn select_stupid_civ_card_move(
                                     else {
                                         continue;
                                     };
-                                    if payment_covers(trade_cards, total + extra, grain, treasury_n) {
+                                    if payment_covers(trade_cards, total + extra, grain, treasury_n)
+                                    {
                                         to_buy.push(name);
                                         total += extra;
                                     }
@@ -960,9 +965,8 @@ fn cheapest_payment(
     }
     let combinations: usize = types.iter().map(|(_, n, _)| n + 1).product();
     let all: Vec<usize> = types.iter().map(|(_, n, _)| *n).collect();
-    let paid_by = |ks: &[usize]| -> usize {
-        types.iter().zip(ks).map(|((_, _, f), k)| f * k * k).sum()
-    };
+    let paid_by =
+        |ks: &[usize]| -> usize { types.iter().zip(ks).map(|((_, _, f), k)| f * k * k).sum() };
     if combinations > 500_000 {
         // Not a hand this game produces; spend everything rather than hang.
         let paid = paid_by(&all);
@@ -982,7 +986,10 @@ fn cheapest_payment(
             let loss = lost + tokens;
             // Ties go to fewer tokens: they are population and score, while
             // spare cards past eight are shed anyway.
-            if best.as_ref().is_none_or(|(l, t, _, _)| (loss, tokens) < (*l, *t)) {
+            if best
+                .as_ref()
+                .is_none_or(|(l, t, _, _)| (loss, tokens) < (*l, *t))
+            {
                 best = Some((loss, tokens, paid, ks.clone()));
             }
         }
@@ -1104,10 +1111,7 @@ fn without_premature_end(
     moves: &HashMap<usize, GameMove>,
 ) -> Vec<(usize, f32)> {
     let is_end = |i: &usize| matches!(moves.get(i), Some(GameMove::EndMovement));
-    let end_score = scored
-        .iter()
-        .find(|(i, _)| is_end(i))
-        .map(|(_, s)| *s);
+    let end_score = scored.iter().find(|(i, _)| is_end(i)).map(|(_, s)| *s);
     let Some(end_score) = end_score else {
         return scored.to_vec();
     };
@@ -1126,9 +1130,9 @@ fn without_premature_end(
 /// the area's limit is removed as surplus at the end of the turn. Always at
 /// least 1, so a chosen move is never a no-op.
 fn fit_to_room(wanted: usize, target: Entity, areas: &HashMap<Entity, AreaSummary>) -> usize {
-    let room = areas
-        .get(&target)
-        .map_or(wanted, |a| a.max_population.saturating_sub(a.my_pop + a.enemy_pop));
+    let room = areas.get(&target).map_or(wanted, |a| {
+        a.max_population.saturating_sub(a.my_pop + a.enemy_pop)
+    });
     wanted.min(room).max(1)
 }
 
@@ -1181,8 +1185,14 @@ mod end_movement_tests {
             (2, GameMove::EndCityConstruction), // any non-End stand-in
         ]);
         let ids = |v: Vec<(usize, f32)>| v.into_iter().map(|(i, _)| i).collect::<Vec<_>>();
-        assert_eq!(ids(without_premature_end(&[(1, 0.15), (2, 0.6)], &moves)), vec![2]);
-        assert_eq!(ids(without_premature_end(&[(1, 0.15), (2, 0.1)], &moves)), vec![1, 2]);
+        assert_eq!(
+            ids(without_premature_end(&[(1, 0.15), (2, 0.6)], &moves)),
+            vec![2]
+        );
+        assert_eq!(
+            ids(without_premature_end(&[(1, 0.15), (2, 0.1)], &moves)),
+            vec![1, 2]
+        );
     }
 }
 

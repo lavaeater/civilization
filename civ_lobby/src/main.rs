@@ -37,8 +37,7 @@ type AppState = Arc<Lobby>;
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -157,7 +156,10 @@ async fn create_game(
         ),
         Err(CreateError::SpawnFailed(msg)) => {
             error!("could not start a game: {msg}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "could not start the game server")
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not start the game server",
+            )
         }
     }
 }

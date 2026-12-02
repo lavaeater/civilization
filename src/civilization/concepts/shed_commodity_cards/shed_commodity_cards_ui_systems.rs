@@ -55,7 +55,10 @@ pub fn spawn_commodity_shed_ui(
     );
 
     ui.foreach_child(holdings, |row, (card, held)| {
-        row.display_flex().flex_row().align_items_center().gap_px(8.0);
+        row.display_flex()
+            .flex_row()
+            .align_items_center()
+            .gap_px(8.0);
 
         row.with_child(|c| {
             c.with_text(
@@ -139,7 +142,10 @@ pub fn update_commodity_shed_ui(
     mut count_texts: Query<(&CommodityShedCountText, &mut Text)>,
     mut progress_text: Query<
         &mut Text,
-        (With<CommodityShedProgressText>, Without<CommodityShedCountText>),
+        (
+            With<CommodityShedProgressText>,
+            Without<CommodityShedCountText>,
+        ),
     >,
     mut confirm_button: Query<
         (&mut BackgroundColor, &mut InteractionPalette),

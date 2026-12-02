@@ -308,7 +308,10 @@ fn field_value<M: Component>(fields: &Query<&EditableText, With<M>>) -> String {
         .map_or_else(String::new, |f| f.value().to_string().trim().to_string())
 }
 
-fn read_name(names: &Query<&EditableText, With<NameField>>, form: &mut SetupForm) -> Option<String> {
+fn read_name(
+    names: &Query<&EditableText, With<NameField>>,
+    form: &mut SetupForm,
+) -> Option<String> {
     let name = field_value(names);
     if name.is_empty() {
         form.message = Some("Type your name first.".into());
@@ -353,9 +356,14 @@ fn start_create(
     .to_string();
     let (tx, rx) = mpsc::channel();
     commands.insert_resource(LobbyFetch(Mutex::new(rx)));
-    http::request("POST", format!("{lobby}/api/games"), Some(body), move |result| {
-        let _ = tx.send((name, interpret(result)));
-    });
+    http::request(
+        "POST",
+        format!("{lobby}/api/games"),
+        Some(body),
+        move |result| {
+            let _ = tx.send((name, interpret(result)));
+        },
+    );
 }
 
 fn join_clicked(
@@ -394,9 +402,14 @@ fn start_join_lookup(
     form.message = Some(format!("Looking for {code}…"));
     let (tx, rx) = mpsc::channel();
     commands.insert_resource(LobbyFetch(Mutex::new(rx)));
-    http::request("GET", format!("{lobby}/api/games/{code}"), None, move |result| {
-        let _ = tx.send((name, interpret(result)));
-    });
+    http::request(
+        "GET",
+        format!("{lobby}/api/games/{code}"),
+        None,
+        move |result| {
+            let _ = tx.send((name, interpret(result)));
+        },
+    );
 }
 
 /// Dev convenience, like `AUTO_ONLINE`: `AUTO_ONLINE_SETUP=create` or
@@ -635,21 +648,36 @@ mod tests {
                 join_url: None
             }
         );
-        assert_eq!(ok(404, r#"{"error":"no such game"}"#), LobbyReply::NoSuchGame);
+        assert_eq!(
+            ok(404, r#"{"error":"no such game"}"#),
+            LobbyReply::NoSuchGame
+        );
         // A bare adv_civ_server: unknown POST → JSON 404, unknown GET → HTML.
         assert_eq!(ok(404, r#"{"error":"not found"}"#), LobbyReply::NotALobby);
         assert_eq!(ok(200, "<!doctype html>"), LobbyReply::NotALobby);
         assert!(matches!(
-            ok(429, r#"{"error":"too many games created from here recently"}"#),
+            ok(
+                429,
+                r#"{"error":"too many games created from here recently"}"#
+            ),
             LobbyReply::Error(_)
         ));
-        assert!(matches!(interpret(Err("refused".into())), LobbyReply::Error(_)));
+        assert!(matches!(
+            interpret(Err("refused".into())),
+            LobbyReply::Error(_)
+        ));
     }
 
     #[test]
     fn codes_are_normalized() {
-        assert_eq!(normalize_code(" Brisk-Otter-42 ").as_deref(), Some("brisk-otter-42"));
-        assert_eq!(normalize_code("brisk otter 42").as_deref(), Some("brisk-otter-42"));
+        assert_eq!(
+            normalize_code(" Brisk-Otter-42 ").as_deref(),
+            Some("brisk-otter-42")
+        );
+        assert_eq!(
+            normalize_code("brisk otter 42").as_deref(),
+            Some("brisk-otter-42")
+        );
         assert_eq!(normalize_code("../x"), None);
         assert_eq!(normalize_code(""), None);
     }

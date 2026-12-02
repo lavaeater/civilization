@@ -15,9 +15,9 @@ const ADJECTIVES: [&str; 40] = [
 
 const ANIMALS: [&str; 40] = [
     "ant", "badger", "bear", "bison", "camel", "cobra", "crane", "crow", "deer", "dolphin",
-    "eagle", "falcon", "fox", "gecko", "goat", "hare", "hawk", "heron", "horse", "ibis",
-    "jackal", "lion", "lynx", "mole", "moose", "otter", "owl", "panther", "raven", "seal",
-    "shark", "snake", "stork", "tiger", "toad", "viper", "walrus", "whale", "wolf", "yak",
+    "eagle", "falcon", "fox", "gecko", "goat", "hare", "hawk", "heron", "horse", "ibis", "jackal",
+    "lion", "lynx", "mole", "moose", "otter", "owl", "panther", "raven", "seal", "shark", "snake",
+    "stork", "tiger", "toad", "viper", "walrus", "whale", "wolf", "yak",
 ];
 
 pub fn generate(rng: &mut impl Rng) -> String {
@@ -56,7 +56,10 @@ mod tests {
 
     #[test]
     fn normalize_rejects_path_tricks_and_accepts_sloppy_typing() {
-        assert_eq!(normalize("  Brisk-Otter-42 ").as_deref(), Some("brisk-otter-42"));
+        assert_eq!(
+            normalize("  Brisk-Otter-42 ").as_deref(),
+            Some("brisk-otter-42")
+        );
         assert_eq!(normalize("../etc"), None);
         assert_eq!(normalize("a/b"), None);
         assert_eq!(normalize(""), None);

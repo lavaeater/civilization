@@ -846,7 +846,10 @@ pub fn process_civ_card_purchase(
             // Self-play (scripts/selfplay.py) reads this to see what the AI buys.
             bevy::log::info!(
                 "[CIV_CARDS] {} bought {:?} for {total_cost}",
-                faction.map_or_else(|| format!("{:?}", purchase.player), |f| format!("{:?}", f.faction)),
+                faction.map_or_else(
+                    || format!("{:?}", purchase.player),
+                    |f| format!("{:?}", f.faction)
+                ),
                 purchase.cards_to_buy
             );
             // Add civilization cards to player
@@ -1069,7 +1072,9 @@ pub fn begin_acquire_civ_cards(
 
 /// End of turn: cards returned this turn go under their stacks (31.81-31.82).
 /// Runs when commodity shedding (31.71) is over, so shed cards join the batch.
-pub fn put_returned_trade_cards_at_bottom(mut trade_cards_resource: ResMut<CivilizationTradeCards>) {
+pub fn put_returned_trade_cards_at_bottom(
+    mut trade_cards_resource: ResMut<CivilizationTradeCards>,
+) {
     trade_cards_resource.put_returned_cards_at_bottom();
 }
 

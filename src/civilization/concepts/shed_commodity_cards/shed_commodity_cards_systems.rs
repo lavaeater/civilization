@@ -1,10 +1,10 @@
 use crate::GameActivity;
+use crate::civilization::cheapest_cards_to_give;
 use crate::civilization::concepts::acquire_trade_cards::{
     CivilizationTradeCards, PlayerTradeCards, TradeCard, TradeCardTrait,
 };
 use crate::civilization::concepts::shed_commodity_cards::shed_commodity_cards_components::*;
 use crate::civilization::concepts::shed_commodity_cards::shed_commodity_cards_ui_components::*;
-use crate::civilization::cheapest_cards_to_give;
 use crate::stupid_ai::IsHuman;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
@@ -16,7 +16,10 @@ pub const COMMODITY_CARD_HAND_LIMIT: usize = 8;
 /// Marks every player whose commodity hand exceeds [`COMMODITY_CARD_HAND_LIMIT`]
 /// with how many cards they must discard. Calamity cards don't count toward
 /// the limit -- they're already capped per-turn by rule 29.5.
-pub fn start_shed_commodity_cards(mut commands: Commands, players: Query<(Entity, &PlayerTradeCards)>) {
+pub fn start_shed_commodity_cards(
+    mut commands: Commands,
+    players: Query<(Entity, &PlayerTradeCards)>,
+) {
     for (player, hand) in players.iter() {
         let total: usize = hand.commodity_cards().values().sum();
         if total > COMMODITY_CARD_HAND_LIMIT {
@@ -35,7 +38,12 @@ pub fn start_shed_commodity_cards(mut commands: Commands, players: Query<(Entity
 /// UI clears that marker.
 pub fn apply_commodity_shed(
     mut commands: Commands,
-    mut shedders: Query<(Entity, &mut PlayerTradeCards, &NeedsToShedCommodityCards, Has<IsHuman>)>,
+    mut shedders: Query<(
+        Entity,
+        &mut PlayerTradeCards,
+        &NeedsToShedCommodityCards,
+        Has<IsHuman>,
+    )>,
     awaiting_query: Query<Entity, With<AwaitingCommodityShedSelection>>,
     mut shed_state: ResMut<CommodityShedSelectionState>,
     mut trade_card_piles: ResMut<CivilizationTradeCards>,
