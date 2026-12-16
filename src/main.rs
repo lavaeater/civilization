@@ -3,7 +3,6 @@
 
 use adv_civ::GamePlugin;
 use adv_civ::civilization::{ChronicleFile, create_session_log};
-use bevy::DefaultPlugins;
 use bevy::asset::AssetMetaCheck;
 use bevy::ecs::system::NonSendMarker;
 use bevy::log::BoxedLayer;
@@ -13,11 +12,17 @@ use bevy::winit::WINIT_WINDOWS;
 use std::io::Cursor;
 use winit::window::Icon;
 
+#[cfg(feature = "playtest")]
+mod playtest;
+
 fn main() {
-    App::new()
-        .insert_resource(ClearColor(Color::linear_rgb(0.4, 0.4, 0.4)))
+    #[cfg(feature = "playtest")]
+    playtest::prepare();
+
+    let mut app = App::new();
+    app.insert_resource(ClearColor(Color::linear_rgb(0.4, 0.4, 0.4)))
         .add_plugins(
-            DefaultPlugins
+            default_plugins()
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: "Bevy game".to_string(), // ToDo
@@ -42,9 +47,32 @@ fn main() {
                 }),
         )
         .add_plugins(GamePlugin)
-        .add_systems(Startup, open_chronicle_file)
-        .add_systems(Startup, set_window_icon)
-        .run();
+        .add_systems(Startup, open_chronicle_file);
+    // A playtest runs without winit, so there is no window to put an icon on.
+    if !playtest_running() {
+        app.add_systems(Startup, set_window_icon);
+    }
+    // Last, after every other plugin (bevy_playtest's README).
+    #[cfg(feature = "playtest")]
+    app.add_plugins(bevy_playtest::PlaytestPlugin);
+    app.run();
+}
+
+/// Bevy's plugin group, or under the `playtest` feature bevy_playtest's pass-through of it,
+/// which swaps winit for a headless loop when a playtest scenario runs
+/// (`docs/bevy-playtest.md`).
+#[cfg(feature = "playtest")]
+fn default_plugins() -> bevy_playtest::PlaytestDefaultPlugins {
+    bevy_playtest::PlaytestDefaultPlugins
+}
+#[cfg(not(feature = "playtest"))]
+fn default_plugins() -> bevy::DefaultPlugins {
+    bevy::DefaultPlugins
+}
+
+/// Whether bevy_playtest has taken this run over.
+fn playtest_running() -> bool {
+    cfg!(feature = "playtest") && std::env::var_os("BEVY_PLAYTEST_SCENARIO").is_some()
 }
 
 /// Everything the console shows also goes to `logs/<stamp>-full.log`, so a

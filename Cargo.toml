@@ -53,6 +53,11 @@ dev = [
     "bevy/dynamic_linking",
 ]
 test-utils = []
+# A seeded bot plays the game headless under `cargo test` while bevy_playtest's oracles watch
+# (`docs/bevy-playtest.md`): `cargo test --features playtest --test playtest -- --ignored --test-threads=1`.
+# Not in the self dev-dependency below, so a plain `cargo test` doesn't build it, and normal and
+# release builds have no bevy_playtest code at all.
+playtest = ["dep:bevy_playtest", "bevy_playtest/takeover"]
 
 [dependencies]
 # Expands Bevy's "2d" and "ui" umbrella features by hand instead of using
@@ -99,6 +104,7 @@ tiny_http = "0.12"
 # websocket works on native and wasm alike — see docs/multiplayer.md.
 lightyear = { version = "0.31", default-features = false, features = ["std", "client", "netcode", "websocket"] }
 base64 = "0.22"
+bevy_playtest = { version = "0.39", optional = true }
 
 # Fetching the join ConnectToken from the HTTP API (blocking, in a thread).
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -115,6 +121,12 @@ getrandom04 = { package = "getrandom", version = "0.4.0-rc.1", features = ["wasm
 wasm-bindgen-futures = "0.4"
 gloo-net = { version = "0.6", default-features = false, features = ["http"] }
 web-sys = { version = "0.3", features = ["Window", "Location", "UrlSearchParams", "Storage"] }
+
+# bevy_playtest 0.39.0 as published, with one fix: its Windows symlink code matched a `Result`
+# as an `Option` and did not compile on Windows (`vendor/bevy_playtest/README.vendor.md`). The
+# same copy as aliens-vs-suburbia's. Drop once fixed upstream.
+[patch.crates-io]
+bevy_playtest = { path = "vendor/bevy_playtest" }
 
 [build-dependencies]
 embed-resource = "1"
