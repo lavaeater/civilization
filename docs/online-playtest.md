@@ -7,21 +7,42 @@ Run these commands from the repository root on Linux with ports 18080 and
 
 ```sh
 cargo test -p adv_civ --lib network_client
+cargo test -p adv_civ_server --bin adv_civ_server
+cargo check -p adv_civ --target wasm32-unknown-unknown
 cargo build -p adv_civ_server --bins -p civ_lobby
 python3 scripts/online_smoke.py
 ```
 
-The smoke test starts a temporary lobby and creates separate 4/4 and 5/5 games.
-Each human seat uses its own HTTP join and WebSocket client. The clients choose
-moves automatically. The check fails if the lobby starts early, seat counts
-diverge, or play stalls before round two. It then disconnects the final client,
-rejoins with its saved token and checks that the faction matches. The test
-prints a temporary log directory. It does not exercise browser UI or trade.
-Keep logs private because clients see their own hands.
+The script starts a temporary lobby and creates 4/4 and 5/5 games. Each
+human seat has an independent HTTP join and WebSocket client. The script
+sets `CIV_TRADE_FIXTURE=1` for the debug server to give players predictable
+hands on the first turn. Release builds exclude this fixture.
+
+The clients make two simultaneous deals, attempt an oversized payment,
+rejoin during settlement and verify the resulting hands. They finish two
+quiet trade phases, reach game round four and reconnect the final seat.
+Keep the printed log directory private because it contains player hands.
+
+## Trading with the debug fixture
+
+1. In **New proposal**, tap each field to cycle its value. Have Egypt offer
+   two Salt and one hidden card to Crete for two Wine and one hidden card.
+   Have Africa offer two Iron and one hidden card to Asia for two Grain and
+   one hidden card. If present, Assyria can watch and end each round.
+2. Everyone taps **End round**. Crete and Asia find their offers with
+   **Next offer** and tap **Accept offer**. Everyone ends the round again.
+3. Choose the hidden card and tap **Add**. Egypt sends Ochre, Crete sends
+   Hides, Africa sends Oil and Asia sends Cloth. Check the preview and tap
+   **Confirm payment**. Reload one browser before it pays and verify that
+   the same payment is still due.
+4. Verify Egypt kept Gold and Crete kept Ivory. Each player should see only
+   their own hand. Check that the next planning round opens after all four
+   payments and that two quiet rounds end trade.
 
 ## Browser playtest
 
 Use a matching web build, lobby and game server behind the same HTTPS origin.
+Leave `CIV_TRADE_FIXTURE` unset for the normal playtest.
 Keep them running throughout the test. A lobby restart loses active sessions.
 Use a separate device or browser profile per player because tabs share the
 reconnect token for a game.
@@ -49,7 +70,8 @@ Start in landscape. Test setup buttons, keyboard entry and joining via link.
 Tap a highlighted area once. For movement, tap a source then a destination.
 Tap empty sea to cancel. Check that dragging, using two fingers or tapping
 a panel button never submits a map move. Rotate and repeat near both edges.
-Background Safari, return and verify that play can continue.
+Background Safari and return. If the connection dropped, tap **Reconnect**
+and verify that the same seat and actions return.
 
 The online map now handles taps. Local play has separate mouse handlers.
 Prioritize any failures that prevent joining or ending a turn. If typing fails,

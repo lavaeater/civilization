@@ -45,7 +45,9 @@ impl Plugin for NetBridgePlugin {
                 receive_settle_trade_offers,
                 receive_end_trade_rounds,
                 broadcast_trade_offers,
-            ),
+            )
+                .chain()
+                .before(resolve_trade_round),
         );
         app.add_observer(on_client_disconnected);
     }
@@ -547,7 +549,16 @@ fn compose_board_view(
 /// Broadcast the public board state whenever populations or stocks change.
 #[allow(clippy::type_complexity)]
 fn broadcast_board_state(
-    changed: Query<(), Or<(Changed<Population>, Changed<TokenStock>, Changed<BuiltCity>)>>,
+    changed: Query<
+        (),
+        Or<(
+            Changed<Population>,
+            Changed<TokenStock>,
+            Changed<BuiltCity>,
+            Changed<PlayerTradeCards>,
+            Changed<PlayerCivilizationCards>,
+        )>,
+    >,
     areas: BoardAreaQuery,
     players: BoardPlayerQuery,
     factions: Query<&Faction>,
@@ -580,8 +591,6 @@ fn sync_joined_clients(
     area_ids: Query<&GameArea>,
     hands: Query<&PlayerTradeCards>,
     available: Query<&AvailableMoves>,
-    open_offers: Query<(Entity, &OpenTradeOffer)>,
-    rounds: Option<Res<TradeRounds>>,
     mut sender: ServerMultiMessageSender,
     server: Single<&Endpoint, With<Server>>,
 ) -> Result {
@@ -590,12 +599,8 @@ fn sync_joined_clients(
     }
     let server = server.into_inner();
     let board = compose_board_view(&areas, &players, &factions);
-    let trade_offers =
-        compose_trade_offers_view(&open_offers, &seats, rounds.as_ref().map_or(0, |r| r.round));
-
     for peer in needs_sync.0.drain(..) {
         let target = NetworkTarget::Single(peer);
-        sender.send::<_, ControlChannel>(&trade_offers, server, &target)?;
         if let Some(activity) = &activity {
             sender.send::<_, ControlChannel>(
                 &PhaseChanged {
@@ -700,134 +705,215 @@ fn card_vec(
     v
 }
 
-#[allow(clippy::type_complexity)]
+fn valid_cards(cards: &[(TradeCard, usize)], total: usize, named: bool) -> bool {
+    cards
+        .iter()
+        .enumerate()
+        .try_fold(0usize, |sum, (i, (card, n))| {
+            if *n == 0
+                || !card.is_tradeable()
+                || (named && !card.is_commodity())
+                || cards[..i].iter().any(|(c, _)| c == card)
+            {
+                return None;
+            }
+            sum.checked_add(*n)
+        })
+        == Some(total)
+}
+
+/// Match local play: answering a partner from the last round is free.
+/// One additional proposal may go to another player.
+fn proposal_options<'a>(
+    player: Entity,
+    round: u32,
+    offers: impl Iterator<Item = &'a OpenTradeOffer> + Clone,
+) -> HumanRound {
+    let free = incoming_senders(player, round.saturating_sub(1), [], offers.clone());
+    let reply_used = reply_used(player, round, &free, [], offers);
+    HumanRound { free, reply_used }
+}
+
 fn receive_propose_trade_offers(
     mut receivers: Query<(Entity, &mut MessageReceiver<ProposeTradeOffer>), With<ClientOf>>,
     seats: Res<Seats>,
-    names: Query<&Name, With<Player>>,
+    rounds: Res<TradeRounds>,
+    traders: Query<(&Name, &PlayerTradeCards, Has<RoundSubmitted>), With<CanTrade>>,
+    offers: Query<&OpenTradeOffer>,
     mut commands: Commands,
 ) {
-    for (client_entity, mut receiver) in receivers.iter_mut() {
-        for propose in receiver.receive() {
-            let Some(seat) = seats.by_client(client_entity) else {
+    for (client, mut receiver) in &mut receivers {
+        let Some(player) = seats.by_client(client).and_then(|s| s.player) else {
+            // Keep draining messages from unseated connections.
+            receiver.receive().for_each(drop);
+            continue;
+        };
+        let mut options = proposal_options(player, rounds.round, offers.iter());
+        for msg in receiver.receive() {
+            let Some(target) = seats
+                .0
+                .iter()
+                .find(|s| s.faction == msg.target)
+                .and_then(|s| s.player)
+            else {
                 continue;
             };
-            let Some(player) = seat.player else { continue };
-            let creator_name = names
-                .get(player)
-                .map_or_else(|_| seat.faction.to_string(), ToString::to_string);
-            let target = propose
-                .target
-                .and_then(|f| seats.0.iter().find(|s| s.faction == f))
-                .and_then(|s| s.player);
-            let target_name = target
-                .and_then(|p| names.get(p).ok())
-                .map(ToString::to_string);
-
-            let mut offer = OpenTradeOffer::new(player, creator_name, target, target_name);
-            offer.offering_guaranteed = card_map(&propose.offering_guaranteed);
-            offer.offering_hidden_count = propose.offering_hidden_count;
-            offer.claim_hidden(propose.offering_claimed.iter().copied());
-            offer.wanting_guaranteed = card_map(&propose.wanting_guaranteed);
-            offer.wanting_hidden_count = propose.wanting_hidden_count;
-
-            if offer.is_valid() {
-                info!("{} proposed a trade offer", seat.faction);
+            let (Ok((name, hand, false)), Ok((other, _, _))) =
+                (traders.get(player), traders.get(target))
+            else {
+                continue;
+            };
+            if target == player
+                || options.blocks(Some(target))
+                || rounds.step != RoundStep::Planning
+                || rounds.round == 0
+                || rounds.round != msg.round
+                || !valid_cards(&msg.offering_guaranteed, 2, true)
+                || !valid_cards(&msg.wanting_guaranteed, 2, true)
+                || msg.offering_hidden_count == 0
+                || msg.offering_hidden_count > hand.number_of_tradeable_cards().saturating_sub(2)
+                || !(1..=usize::from(u8::MAX)).contains(&msg.wanting_hidden_count)
+            {
+                continue;
+            }
+            let mut offer = OpenTradeOffer::new(
+                player,
+                name.to_string(),
+                Some(target),
+                Some(other.to_string()),
+            );
+            offer.offering_guaranteed = card_map(&msg.offering_guaranteed);
+            offer.offering_hidden_count = msg.offering_hidden_count;
+            offer.claim_hidden(msg.offering_claimed);
+            offer.wanting_guaranteed = card_map(&msg.wanting_guaranteed);
+            offer.wanting_hidden_count = msg.wanting_hidden_count;
+            if can_cover(hand, [&DealPayment::creator_side(&offer)]) {
+                options.reply_used |= options.costs_reply(Some(target));
                 commands.spawn(offer);
-            } else {
-                warn!(
-                    "{} proposed an invalid trade offer (needs exactly 2 guaranteed cards \
-                     and >=3 total on each side) — dropped",
-                    seat.faction
-                );
             }
         }
     }
 }
 
-#[allow(clippy::type_complexity)]
 fn receive_accept_trade_offers(
     mut receivers: Query<(Entity, &mut MessageReceiver<AcceptTradeOffer>), With<ClientOf>>,
     seats: Res<Seats>,
+    rounds: Res<TradeRounds>,
+    traders: Query<(&PlayerTradeCards, Has<RoundSubmitted>), With<CanTrade>>,
     mut offers: Query<&mut OpenTradeOffer>,
 ) {
-    for (client_entity, mut receiver) in receivers.iter_mut() {
-        for accept in receiver.receive() {
-            let Some(seat) = seats.by_client(client_entity) else {
+    for (client, mut receiver) in &mut receivers {
+        for msg in receiver.receive() {
+            let Some(player) = seats.by_client(client).and_then(|s| s.player) else {
                 continue;
             };
-            let Some(player) = seat.player else { continue };
-            let Some(offer_entity) = Entity::try_from_bits(accept.offer.0) else {
+            let Ok((hand, false)) = traders.get(player) else {
                 continue;
             };
-            let Ok(mut offer) = offers.get_mut(offer_entity) else {
-                warn!("{} tried to accept a nonexistent trade offer", seat.faction);
+            let Some(id) = Entity::try_from_bits(msg.offer.0) else {
                 continue;
             };
-            // Binds when the trade round ends.
-            if offer.request_accept(player) {
-                info!("{} accepts a trade offer this round", seat.faction);
+            let Ok(mut offer) = offers.get_mut(id) else {
+                continue;
+            };
+            let payment = if offer.creator == player {
+                DealPayment::creator_side(&offer)
             } else {
-                warn!(
-                    "{} could not accept that trade offer (own offer, already \
-                     accepted/withdrawn, or not the target)",
-                    seat.faction
-                );
+                DealPayment::acceptor_side(&offer)
+            };
+            if rounds.step == RoundStep::Planning
+                && offer.round < rounds.round
+                && !offer.accept_requested
+                && can_cover(hand, [&payment])
+            {
+                offer.request_accept(player);
             }
         }
     }
 }
 
-#[allow(clippy::type_complexity)]
 fn receive_end_trade_rounds(
     mut receivers: Query<(Entity, &mut MessageReceiver<EndTradeRound>), With<ClientOf>>,
     seats: Res<Seats>,
+    rounds: Res<TradeRounds>,
     traders: Query<(), With<CanTrade>>,
     mut commands: Commands,
 ) {
-    for (client_entity, mut receiver) in receivers.iter_mut() {
-        for _ in receiver.receive() {
-            let Some(player) = seats.by_client(client_entity).and_then(|s| s.player) else {
+    for (client, mut receiver) in &mut receivers {
+        for msg in receiver.receive() {
+            let Some(player) = seats.by_client(client).and_then(|s| s.player) else {
                 continue;
             };
-            if traders.contains(player) {
+            if rounds.step == RoundStep::Planning
+                && rounds.round > 0
+                && msg.round == rounds.round
+                && traders.contains(player)
+            {
                 commands.entity(player).insert(RoundSubmitted);
             }
         }
     }
 }
 
-#[allow(clippy::type_complexity)]
+fn payment_due(offer: &OpenTradeOffer, player: Entity) -> Option<DealPayment> {
+    if !offer.is_settling() {
+        return None;
+    }
+    if offer.creator == player && offer.creator_actual_cards.is_none() {
+        Some(DealPayment::creator_side(offer))
+    } else if offer.accepted_by == Some(player) && offer.acceptor_actual_cards.is_none() {
+        Some(DealPayment::acceptor_side(offer))
+    } else {
+        None
+    }
+}
+
+fn valid_payment(hand: &PlayerTradeCards, due: &DealPayment, cards: &[(TradeCard, usize)]) -> bool {
+    valid_cards(cards, due.total(), false)
+        && cards
+            .iter()
+            .all(|(c, n)| hand.number_of_cards_for_trade_card(*c) >= *n)
+        && due
+            .named
+            .iter()
+            .all(|(c, n)| cards.iter().any(|(k, m)| k == c && m >= n))
+}
+
 fn receive_settle_trade_offers(
     mut receivers: Query<(Entity, &mut MessageReceiver<SettleTradeOffer>), With<ClientOf>>,
     seats: Res<Seats>,
-    mut offers: Query<&mut OpenTradeOffer>,
+    rounds: Res<TradeRounds>,
+    hands: Query<&PlayerTradeCards>,
+    mut offers: Query<(Entity, &mut OpenTradeOffer)>,
 ) {
-    for (client_entity, mut receiver) in receivers.iter_mut() {
-        for settle in receiver.receive() {
-            let Some(seat) = seats.by_client(client_entity) else {
+    for (client, mut receiver) in &mut receivers {
+        for msg in receiver.receive() {
+            if rounds.step != RoundStep::Settling {
+                continue;
+            }
+            let Some(player) = seats.by_client(client).and_then(|s| s.player) else {
                 continue;
             };
-            let Some(player) = seat.player else { continue };
-            let Some(offer_entity) = Entity::try_from_bits(settle.offer.0) else {
+            let Some(id) = Entity::try_from_bits(msg.offer.0) else {
                 continue;
             };
-            let Ok(mut offer) = offers.get_mut(offer_entity) else {
-                warn!("{} tried to settle a nonexistent trade offer", seat.faction);
+            let (Ok(hand), Ok((_, offer))) = (hands.get(player), offers.get(id)) else {
                 continue;
             };
-            let cards = card_map(&settle.cards);
+            let Some(due) = payment_due(offer, player) else {
+                continue;
+            };
+            let available = hand_for_settling(hand, player, id, &offers);
+            if !valid_payment(&available, &due, &msg.cards) {
+                continue;
+            }
+            let Ok((_, mut offer)) = offers.get_mut(id) else {
+                continue;
+            };
             if offer.creator == player {
-                offer.settle_creator(cards);
-                info!("{} settled their side of a trade offer", seat.faction);
-            } else if offer.accepted_by == Some(player) {
-                offer.settle_acceptor(cards);
-                info!("{} settled their side of a trade offer", seat.faction);
+                offer.settle_creator(card_map(&msg.cards));
             } else {
-                warn!(
-                    "{} tried to settle a trade offer they're not party to",
-                    seat.faction
-                );
+                offer.settle_acceptor(card_map(&msg.cards));
             }
         }
     }
@@ -853,6 +939,9 @@ fn to_net_trade_offer(
         target,
         accepted_by,
         settling: offer.is_settling(),
+        requested: false,
+        awaiting_maker: offer.awaiting_maker,
+        payment_hand: None,
         offering_guaranteed: card_vec(&offer.offering_guaranteed),
         offering_hidden_count: offer.offering_hidden_count,
         offering_claimed: card_vec(&offer.offering_claimed),
@@ -861,42 +950,127 @@ fn to_net_trade_offer(
     })
 }
 
-fn compose_trade_offers_view(
-    all_offers: &Query<(Entity, &OpenTradeOffer)>,
-    seats: &Seats,
-    round: u32,
-) -> TradeOffersView {
-    TradeOffersView {
-        offers: all_offers
-            .iter()
-            // Made this round: the table sees it when the next one opens.
-            .filter(|(_, o)| !o.withdrawn && o.round < round)
-            .filter_map(|(e, o)| to_net_trade_offer(e, o, seats))
-            .collect(),
-    }
-}
-
-/// Broadcast the full open-offers list whenever any offer changes or is
-/// removed (settled offers get despawned elsewhere once both sides commit).
+/// A fresh connection always gets its own snapshot. Compare contents because
+/// the round clock changes every frame even when nobody acts.
 fn broadcast_trade_offers(
-    changed: Query<(), Changed<OpenTradeOffer>>,
-    mut removed: RemovedComponents<OpenTradeOffer>,
-    all_offers: Query<(Entity, &OpenTradeOffer)>,
+    offers: Query<(Entity, &OpenTradeOffer)>,
     seats: Res<Seats>,
-    rounds: Option<Res<TradeRounds>>,
+    rounds: Res<TradeRounds>,
+    traders: Query<Has<RoundSubmitted>, With<CanTrade>>,
+    hands: Query<&PlayerTradeCards>,
+    mut sent: Local<std::collections::HashMap<Entity, TradeOffersView>>,
     mut sender: ServerMultiMessageSender,
     server: Single<&Endpoint, With<Server>>,
 ) -> Result {
-    let any_removed = !removed.is_empty();
-    removed.clear();
-    let new_round = rounds.as_ref().is_some_and(|r| r.is_changed());
-    if (changed.is_empty() && !any_removed && !new_round)
-        || seats.0.iter().all(|s| s.client.is_none())
-    {
+    sent.retain(|client, _| seats.by_client(*client).is_some());
+    if rounds.round == 0 && sent.is_empty() {
         return Ok(());
     }
-    let view =
-        compose_trade_offers_view(&all_offers, &seats, rounds.as_ref().map_or(0, |r| r.round));
-    sender.send::<_, ControlChannel>(&view, server.into_inner(), &NetworkTarget::All)?;
+    let server = server.into_inner();
+    let mut table = TradeOffersView {
+        round: rounds.round,
+        settling: rounds.step == RoundStep::Settling,
+        ..default()
+    };
+    for seat in &seats.0 {
+        if let Some(player) = seat.player
+            && let Ok(done) = traders.get(player)
+        {
+            table.partners.push(seat.faction);
+            let waiting = if table.settling {
+                offers.iter().any(|(_, o)| payment_due(o, player).is_some())
+            } else {
+                !done
+            };
+            if waiting {
+                table.waiting.push(seat.faction);
+            }
+        }
+    }
+    for seat in &seats.0 {
+        let (Some(client), Some(peer), Some(player)) = (seat.client, seat.peer, seat.player) else {
+            continue;
+        };
+        let mut view = table.clone();
+        let options = proposal_options(player, rounds.round, offers.iter().map(|(_, o)| o));
+        view.partners.retain(|f| {
+            *f != seat.faction
+                && !options.blocks(
+                    seats
+                        .0
+                        .iter()
+                        .find(|s| s.faction == *f)
+                        .and_then(|s| s.player),
+                )
+        });
+        for (id, o) in &offers {
+            if o.withdrawn || !rounds.seen(o.round, o.creator, player) {
+                continue;
+            }
+            let Some(mut item) = to_net_trade_offer(id, o, &seats) else {
+                continue;
+            };
+            item.requested = o.accept_requested && (o.can_accept(player) || o.can_confirm(player));
+            if payment_due(o, player).is_some()
+                && let Ok(hand) = hands.get(player)
+            {
+                item.payment_hand =
+                    Some(hand_for_settling(hand, player, id, &offers).cards_with_counts());
+            }
+            view.offers.push(item);
+        }
+        view.offers.sort_by_key(|o| o.id.0);
+        if sent.get(&client) != Some(&view) {
+            sender.send::<_, ControlChannel>(&view, server, &NetworkTarget::Single(peer))?;
+            sent.insert(client, view);
+        }
+    }
+    if rounds.round == 0 {
+        sent.clear();
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn one_proposal_leaves_replies_to_incoming_partners_available() {
+        let me = Entity::from_raw_u32(1).unwrap();
+        let other = Entity::from_raw_u32(2).unwrap();
+        let partner = Entity::from_raw_u32(3).unwrap();
+        let mut sent = OpenTradeOffer::new(me, "Me", Some(other), None);
+        sent.round = 2;
+        let mut received = OpenTradeOffer::new(partner, "Partner", Some(me), None);
+        received.round = 1;
+        let options = proposal_options(me, 2, [&sent, &received].into_iter());
+        assert!(options.blocks(Some(other)));
+        assert!(!options.blocks(Some(partner)));
+    }
+
+    #[test]
+    fn settlement_requires_exact_count_named_cards_and_owned_tradeable_extras() {
+        use TradeCard::*;
+        let hand = PlayerTradeCards::from_cards_vec(vec![
+            (Salt, 2),
+            (Ochre, 2),
+            (Flood, 1),
+            (Treachery, 1),
+        ]);
+        let due = DealPayment {
+            named: card_map(&[(Salt, 2)]),
+            hidden: 1,
+        };
+        assert!(valid_payment(&hand, &due, &[(Salt, 2), (Treachery, 1)]));
+        for bad in [
+            vec![(Salt, 2), (Flood, 1)],
+            vec![(Salt, 2), (Ochre, 2)],
+            vec![(Salt, 1), (Ochre, 2)],
+            vec![(Salt, 3)],
+            vec![(Salt, 2), (Salt, 1)],
+            vec![(Salt, usize::MAX), (Ochre, 4)],
+        ] {
+            assert!(!valid_payment(&hand, &due, &bad));
+        }
+    }
 }

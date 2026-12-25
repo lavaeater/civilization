@@ -232,6 +232,10 @@ impl Plugin for HeadlessGamePlugin {
                 .collect(),
         ));
 
+        #[cfg(debug_assertions)]
+        if std::env::var("CIV_TRADE_FIXTURE").as_deref() == Ok("1") {
+            app.add_systems(OnEnter(GameActivity::AcquireTradeCards), seed_trade_hands);
+        }
         app.add_systems(Startup, spawn_dummy_camera)
             .add_systems(
                 Update,
@@ -356,5 +360,30 @@ fn bind_seats(
             entity.insert(Name::new(name.clone()));
         }
         info!("Seat {} bound to player {player:?}", seat.faction);
+    }
+}
+
+/// Reproducible first trade for scripts/online_smoke.py. Never built into releases.
+#[cfg(debug_assertions)]
+fn seed_trade_hands(
+    seats: Res<Seats>,
+    mut hands: Query<&mut PlayerTradeCards>,
+    mut seeded: Local<bool>,
+) {
+    if *seeded {
+        return;
+    }
+    *seeded = true;
+    for (i, seat) in seats.0.iter().enumerate() {
+        let Some(player) = seat.player else { continue };
+        if let Ok(mut hand) = hands.get_mut(player) {
+            use adv_civ_protocol::TradeCard::*;
+            *hand = PlayerTradeCards::from_cards_vec(match i {
+                0 => vec![(Salt, 2), (Ochre, 1), (Gold, 1)],
+                1 => vec![(Wine, 2), (Hides, 1), (Ivory, 1)],
+                3 => vec![(Grain, 2), (Cloth, 1)],
+                _ => vec![(Iron, 2), (Oil, 1)],
+            });
+        }
     }
 }

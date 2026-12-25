@@ -157,6 +157,11 @@ fn save_reconnect_token(_game_code: Option<&str>, token: &str) {
 #[derive(Resource)]
 struct JoinFetch(Mutex<mpsc::Receiver<Result<JoinInfo, String>>>);
 
+/// Keep the current seat across transport failures even when browser storage
+/// is unavailable. Removed on leaving this game.
+#[derive(Resource)]
+struct SessionToken(String);
+
 /// True when this session authenticated with a ConnectToken — the seat was
 /// already claimed via the HTTP join, so no JoinGame message is sent.
 #[derive(Resource, Default)]
@@ -179,7 +184,7 @@ pub struct NetGame {
     pub selected_source: Option<AreaId>,
     /// Every currently-open trade offer, from anyone (rule 28.1's "open
     /// negotiation" is public); see `docs/multiplayer.md`.
-    pub trade_offers: Vec<NetTradeOffer>,
+    pub trade: TradeOffersView,
     /// UI rebuild flag — set by every mutation above.
     dirty: bool,
 }
@@ -208,7 +213,7 @@ pub struct SubmitSettleTradeOffer(pub SettleTradeOffer);
 
 /// Written by the trade panel's "End round" button.
 #[derive(Message)]
-pub struct SubmitEndTradeRound;
+pub struct SubmitEndTradeRound(pub u32);
 
 /// The full set of commodity (non-calamity) trade cards, in a fixed order —
 /// there's no `TradeCard::ALL` in the protocol crate, and the propose-offer
@@ -234,36 +239,8 @@ const COMMODITY_CARDS: [TradeCard; 18] = [
     TradeCard::Ivory,
 ];
 
-/// Client-local state for the "propose a new offer" form. Both guaranteed
-/// slots on each side are the same card (2 of it) — the simplest form that
-/// still satisfies rule 28.3's "at least 2 truthfully-named cards"; a real
-/// UI could let the two guaranteed cards differ, this doesn't need a full
-/// card-picker widget to be genuinely useful.
-#[derive(Resource)]
-struct TradeDraft {
-    offering_card: usize,
-    offering_hidden: usize,
-    wanting_card: usize,
-    wanting_hidden: usize,
-    /// Index into `COMMODITY_CARDS` for what the hidden cards are said to
-    /// be; `None` = say nothing. Hidden cards may be anything (rule 28.3).
-    claim: Option<usize>,
-    /// Index into the *other* connected factions; `None` = open to anyone.
-    target: Option<usize>,
-}
-
-impl Default for TradeDraft {
-    fn default() -> Self {
-        TradeDraft {
-            offering_card: 0,
-            offering_hidden: 1,
-            wanting_card: 1,
-            wanting_hidden: 1,
-            claim: None,
-            target: None,
-        }
-    }
-}
+mod trade;
+use trade::TradeDraft;
 
 /// The lightyear client connection entity for this session.
 #[derive(Resource)]
@@ -299,6 +276,7 @@ impl Plugin for NetworkClientPlugin {
                     poll_join_fetch.run_if(resource_exists::<JoinFetch>),
                     join_when_connected,
                     receive_net_messages,
+                    detect_disconnect,
                     forward_submitted_moves,
                     forward_trade_actions,
                     spawn_net_map,
@@ -321,7 +299,14 @@ fn auto_online(mut next_state: ResMut<NextState<GameState>>) {
     }
 }
 
-fn start_join(mut commands: Commands, settings: Res<NetworkSettings>, mut net: ResMut<NetGame>) {
+fn start_join(
+    mut commands: Commands,
+    settings: Res<NetworkSettings>,
+    mut net: ResMut<NetGame>,
+    token: Option<Res<SessionToken>>,
+    mut draft: ResMut<TradeDraft>,
+) {
+    *draft = TradeDraft::default();
     *net = NetGame::default();
     net.touch();
 
@@ -335,7 +320,9 @@ fn start_join(mut commands: Commands, settings: Res<NetworkSettings>, mut net: R
         request_join_token(
             api_url,
             settings.player_name.clone(),
-            load_reconnect_token(settings.game_code.as_deref()),
+            token
+                .map(|t| t.0.clone())
+                .or_else(|| load_reconnect_token(settings.game_code.as_deref())),
             tx,
         );
     } else {
@@ -449,6 +436,7 @@ fn poll_join_fetch(
             // one we already had handed back — see docs/multiplayer.md.
             if let Some(token) = &info.reconnect_token {
                 save_reconnect_token(settings.game_code.as_deref(), token);
+                commands.insert_resource(SessionToken(token.clone()));
             }
             let token_bytes = match base64::engine::general_purpose::STANDARD
                 .decode(&info.token_b64)
@@ -525,10 +513,11 @@ fn disconnect_and_cleanup(
     mut map_state: ResMut<NetMapState>,
 ) {
     if let Some(client) = client {
-        commands.entity(client.0).despawn();
+        commands.entity(client.0).try_despawn();
         commands.remove_resource::<NetClient>();
     }
     commands.remove_resource::<JoinFetch>();
+    commands.remove_resource::<SessionToken>();
     for root in roots.iter() {
         commands.entity(root).despawn();
     }
@@ -927,6 +916,20 @@ fn refresh_map_highlights(
     }
 }
 
+fn detect_disconnect(
+    client: Option<Res<NetClient>>,
+    connected: Query<(), With<Connected>>,
+    mut net: ResMut<NetGame>,
+) {
+    if net.connected && client.is_some_and(|c| !connected.contains(c.0)) {
+        *net = NetGame {
+            last_error: Some("Connection lost. Reconnect to reclaim your seat.".into()),
+            ..default()
+        };
+        net.touch();
+    }
+}
+
 fn join_when_connected(
     connected: Query<&mut MessageSender<JoinGame>, Added<Connected>>,
     settings: Res<NetworkSettings>,
@@ -963,6 +966,7 @@ fn receive_net_messages(
     mut board: Query<&mut MessageReceiver<GameStateView>>,
     mut hands: Query<&mut MessageReceiver<YourHand>>,
     mut trade_offers: Query<&mut MessageReceiver<TradeOffersView>>,
+    mut draft: ResMut<TradeDraft>,
     mut net: ResMut<NetGame>,
 ) {
     for mut receiver in &mut accepted {
@@ -1015,7 +1019,10 @@ fn receive_net_messages(
     }
     for mut receiver in &mut trade_offers {
         for msg in receiver.receive() {
-            net.trade_offers = msg.offers;
+            if net.trade.round != msg.round {
+                *draft = TradeDraft::default();
+            }
+            net.trade = msg;
             net.touch();
         }
     }
@@ -1034,9 +1041,9 @@ fn forward_trade_actions(
     mut end_round_senders: Query<&mut MessageSender<EndTradeRound>>,
     mut net: ResMut<NetGame>,
 ) {
-    for _ in end_round.read() {
+    for &SubmitEndTradeRound(round) in end_round.read() {
         for mut sender in &mut end_round_senders {
-            sender.send::<ControlChannel>(EndTradeRound);
+            sender.send::<ControlChannel>(EndTradeRound { round });
         }
         net.touch();
     }
@@ -1116,6 +1123,7 @@ fn rebuild_online_ui(
     let title = match (&net.seated_as, net.connected) {
         (Some((name, faction)), _) => format!("{name} — {faction}"),
         (None, true) => "Joining…".into(),
+        (None, false) if net.last_error.is_some() => "Offline".into(),
         (None, false) => "Connecting…".into(),
     };
     ui.add_text_child(title, Some(TextStyle::size(28.0)));
@@ -1124,6 +1132,23 @@ fn rebuild_online_ui(
     }
     if let Some(error) = &net.last_error {
         ui.add_text_child(error.clone(), Some(TextStyle::size(16.0)));
+        if !net.connected {
+            ui.add_button_observe(
+                "Reconnect",
+                |b| {
+                    b.size(px(220.0), px(44.0));
+                },
+                |_: On<bevy::ui_widgets::Activate>,
+                 mut commands: Commands,
+                 client: Option<Res<NetClient>>| {
+                    if let Some(client) = client {
+                        commands.entity(client.0).try_despawn();
+                        commands.remove_resource::<NetClient>();
+                    }
+                    commands.run_system_cached(start_join);
+                },
+            );
+        }
     }
 
     // ── Lobby (before the game starts) ──────────────────────────────────
@@ -1167,7 +1192,7 @@ fn rebuild_online_ui(
     }
 
     // ── Your moves ───────────────────────────────────────────────────────
-    if !net.moves.is_empty() {
+    if !net.moves.is_empty() && net.phase != Some(NetPhase::Trade) {
         ui.add_text_child("Your moves:", Some(TextStyle::size(20.0)));
         // Spatial hint: the map is the primary input; buttons are a fallback.
         let map_clickable = net
@@ -1230,244 +1255,9 @@ fn rebuild_online_ui(
     }
 
     // ── Trade ────────────────────────────────────────────────────────────
-    // Simplified UI, deliberately: real trade lets you name any two distinct
-    // guaranteed cards per side and pick exact settlement cards. This cycles
-    // through one card type at a time (both guaranteed slots = 2 of it) and
-    // settles using your actual hand, rather than building a full card
-    // picker widget — see docs/roadmap.md's trade design sketch for where a
-    // richer UI (and the negotiation/counter-offer model) could go.
-    if matches!(net.phase, Some(NetPhase::Trade)) {
-        let my_faction = net.seated_as.as_ref().map(|(_, f)| *f);
-
-        ui.add_text_child(
-            "Trade goes in rounds: accepts bind when everyone has ended the round.",
-            Some(TextStyle::size(14.0)),
-        );
-        ui.add_button_observe(
-            "End round",
-            |btn| {
-                btn.size(px(140.0), px(28.0));
-            },
-            |_: On<bevy::ui_widgets::Activate>, mut writer: MessageWriter<SubmitEndTradeRound>| {
-                writer.write(SubmitEndTradeRound);
-            },
-        );
-        ui.add_text_child("Trade offers:", Some(TextStyle::size(20.0)));
-        if net.trade_offers.is_empty() {
-            ui.add_text_child("(none yet)", Some(TextStyle::size(14.0)));
-        }
-        for offer in net.trade_offers.clone() {
-            let offering =
-                describe_offer_side(&offer.offering_guaranteed, offer.offering_hidden_count);
-            let offering = describe_claim(offering, &offer.offering_claimed);
-            let wanting =
-                describe_offer_side(&offer.wanting_guaranteed, offer.wanting_hidden_count);
-            let target_str = offer.target.map_or("anyone".to_string(), |f| f.to_string());
-            let accepted_str = offer
-                .accepted_by
-                .map_or(String::new(), |a| format!(" — accepted by {a}"));
-            ui.add_text_child(
-                format!(
-                    "{} offers {} for {} (to {}){}",
-                    offer.creator, offering, wanting, target_str, accepted_str
-                ),
-                Some(TextStyle::size(14.0)),
-            );
-
-            let can_accept = my_faction.is_some_and(|me| {
-                me != offer.creator
-                    && offer.accepted_by.is_none()
-                    && offer.target.is_none_or(|t| t == me)
-            });
-            if can_accept {
-                let id = offer.id;
-                ui.add_button_observe(
-                    "Accept",
-                    |btn| {
-                        btn.size(px(100.0), px(28.0));
-                    },
-                    move |_: On<bevy::ui_widgets::Activate>,
-                          mut writer: MessageWriter<SubmitAcceptTradeOffer>| {
-                        writer.write(SubmitAcceptTradeOffer(id));
-                    },
-                );
-            }
-
-            let am_party =
-                my_faction.is_some_and(|me| offer.creator == me || offer.accepted_by == Some(me));
-            if offer.settling && am_party {
-                let id = offer.id;
-                ui.add_button_observe(
-                    "Settle (use my hand)",
-                    |btn| {
-                        btn.size(px(180.0), px(28.0));
-                    },
-                    move |_: On<bevy::ui_widgets::Activate>,
-                          mut writer: MessageWriter<SubmitSettleTradeOffer>,
-                          net: Res<NetGame>| {
-                        writer.write(SubmitSettleTradeOffer(SettleTradeOffer {
-                            offer: id,
-                            cards: net.hand.clone(),
-                        }));
-                    },
-                );
-            }
-        }
-
-        ui.add_text_child("Propose an offer:", Some(TextStyle::size(20.0)));
-        let offering_card = COMMODITY_CARDS[draft.offering_card % COMMODITY_CARDS.len()];
-        let wanting_card = COMMODITY_CARDS[draft.wanting_card % COMMODITY_CARDS.len()];
-        let other_factions: Vec<GameFaction> = net
-            .board
-            .as_ref()
-            .map(|b| {
-                b.players
-                    .iter()
-                    .map(|p| p.faction)
-                    .filter(|f| Some(*f) != my_faction)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let target_label = draft
-            .target
-            .and_then(|i| other_factions.get(i))
-            .map_or("anyone".to_string(), ToString::to_string);
-
-        let claim_label = draft.claim.map_or(String::new(), |i| {
-            format!(
-                " (said to be {})",
-                COMMODITY_CARDS[i % COMMODITY_CARDS.len()]
-            )
-        });
-        ui.add_text_child(
-            format!(
-                "Offering 2× {offering_card} + {} hidden{claim_label}, for 2× {wanting_card} + {} hidden, to {target_label}",
-                draft.offering_hidden, draft.wanting_hidden
-            ),
-            Some(TextStyle::size(14.0)),
-        );
-
-        ui.add_button_observe(
-            "Cycle offering card",
-            |btn| {
-                btn.size(px(200.0), px(28.0));
-            },
-            |_: On<bevy::ui_widgets::Activate>,
-             mut draft: ResMut<TradeDraft>,
-             mut net: ResMut<NetGame>| {
-                draft.offering_card = (draft.offering_card + 1) % COMMODITY_CARDS.len();
-                net.touch();
-            },
-        );
-        ui.add_button_observe(
-            "Cycle offering hidden count",
-            |btn| {
-                btn.size(px(240.0), px(28.0));
-            },
-            |_: On<bevy::ui_widgets::Activate>,
-             mut draft: ResMut<TradeDraft>,
-             mut net: ResMut<NetGame>| {
-                draft.offering_hidden = (draft.offering_hidden + 1) % 5;
-                net.touch();
-            },
-        );
-        ui.add_button_observe(
-            "Cycle what you say they are",
-            |btn| {
-                btn.size(px(260.0), px(28.0));
-            },
-            |_: On<bevy::ui_widgets::Activate>,
-             mut draft: ResMut<TradeDraft>,
-             mut net: ResMut<NetGame>| {
-                draft.claim = match draft.claim {
-                    None => Some(0),
-                    Some(i) if i + 1 < COMMODITY_CARDS.len() => Some(i + 1),
-                    Some(_) => None,
-                };
-                net.touch();
-            },
-        );
-        ui.add_button_observe(
-            "Cycle wanting card",
-            |btn| {
-                btn.size(px(200.0), px(28.0));
-            },
-            |_: On<bevy::ui_widgets::Activate>,
-             mut draft: ResMut<TradeDraft>,
-             mut net: ResMut<NetGame>| {
-                draft.wanting_card = (draft.wanting_card + 1) % COMMODITY_CARDS.len();
-                net.touch();
-            },
-        );
-        ui.add_button_observe(
-            "Cycle wanting hidden count",
-            |btn| {
-                btn.size(px(240.0), px(28.0));
-            },
-            |_: On<bevy::ui_widgets::Activate>,
-             mut draft: ResMut<TradeDraft>,
-             mut net: ResMut<NetGame>| {
-                draft.wanting_hidden = (draft.wanting_hidden + 1) % 5;
-                net.touch();
-            },
-        );
-        let other_factions_for_cycle = other_factions.clone();
-        ui.add_button_observe(
-            "Cycle target",
-            |btn| {
-                btn.size(px(160.0), px(28.0));
-            },
-            move |_: On<bevy::ui_widgets::Activate>,
-                  mut draft: ResMut<TradeDraft>,
-                  mut net: ResMut<NetGame>| {
-                if other_factions_for_cycle.is_empty() {
-                    draft.target = None;
-                } else {
-                    draft.target = Some(
-                        draft
-                            .target
-                            .map_or(0, |i| (i + 1) % (other_factions_for_cycle.len() + 1)),
-                    );
-                    if draft.target == Some(other_factions_for_cycle.len()) {
-                        draft.target = None;
-                    }
-                }
-                net.touch();
-            },
-        );
-        ui.add_button_observe(
-            "Publish offer",
-            |btn| {
-                btn.size(px(160.0), px(32.0));
-            },
-            move |_: On<bevy::ui_widgets::Activate>,
-                  draft: Res<TradeDraft>,
-                  mut writer: MessageWriter<SubmitProposeTradeOffer>| {
-                let offering_card = COMMODITY_CARDS[draft.offering_card % COMMODITY_CARDS.len()];
-                let wanting_card = COMMODITY_CARDS[draft.wanting_card % COMMODITY_CARDS.len()];
-                let target = draft.target.and_then(|i| other_factions.get(i)).copied();
-                writer.write(SubmitProposeTradeOffer(ProposeTradeOffer {
-                    offering_guaranteed: vec![(offering_card, 2)],
-                    offering_hidden_count: draft.offering_hidden,
-                    offering_claimed: draft
-                        .claim
-                        .filter(|_| draft.offering_hidden > 0)
-                        .map_or_default(|i| {
-                            vec![(
-                                COMMODITY_CARDS[i % COMMODITY_CARDS.len()],
-                                draft.offering_hidden,
-                            )]
-                        }),
-                    wanting_guaranteed: vec![(wanting_card, 2)],
-                    wanting_hidden_count: draft.wanting_hidden,
-                    target,
-                }));
-            },
-        );
-    }
-
-    // ── Board summary ────────────────────────────────────────────────────
-    if let Some(board) = &net.board {
+    if net.phase == Some(NetPhase::Trade) {
+        trade::render(&mut ui, &net, &draft);
+    } else if let Some(board) = &net.board {
         for player in &board.players {
             ui.add_text_child(
                 format!(
@@ -1572,6 +1362,27 @@ fn describe_net_move(game_move: &NetGameMove) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn losing_the_connection_clears_stale_actions() {
+        let mut app = App::new();
+        let client = app.world_mut().spawn_empty().id();
+        app.insert_resource(NetClient(client))
+            .insert_resource(NetGame {
+                connected: true,
+                moves: vec![(0, pop_exp(1))],
+                trade: TradeOffersView {
+                    round: 2,
+                    ..default()
+                },
+                ..default()
+            })
+            .add_systems(Update, detect_disconnect);
+        app.update();
+        let net = app.world().resource::<NetGame>();
+        assert!(!net.connected && net.moves.is_empty() && net.trade.round == 0);
+        assert!(net.last_error.is_some() && net.dirty);
+    }
 
     #[test]
     fn online_map_fits_beside_panel_after_rotation() {

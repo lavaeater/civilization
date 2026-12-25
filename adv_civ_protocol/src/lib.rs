@@ -13,7 +13,7 @@ mod plugin;
 mod trade_cards;
 
 /// Identifies this game protocol to netcode; client and server must agree.
-pub const PROTOCOL_ID: u64 = 0xC1_71_20_26;
+pub const PROTOCOL_ID: u64 = 0xC1_71_20_27;
 
 pub use civ_cards::{CivCardName, CivCardType, Credits};
 pub use faction::GameFaction;

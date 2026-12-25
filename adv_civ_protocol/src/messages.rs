@@ -162,6 +162,7 @@ impl SubmitMove {
 /// from an enumerated move list.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ProposeTradeOffer {
+    pub round: u32,
     pub offering_guaranteed: Vec<(TradeCard, usize)>,
     pub offering_hidden_count: usize,
     /// What the proposer *says* the hidden cards are. Talk, not a promise
@@ -171,8 +172,7 @@ pub struct ProposeTradeOffer {
     pub offering_claimed: Vec<(TradeCard, usize)>,
     pub wanting_guaranteed: Vec<(TradeCard, usize)>,
     pub wanting_hidden_count: usize,
-    /// `None` = open to anyone.
-    pub target: Option<GameFaction>,
+    pub target: GameFaction,
 }
 
 /// Accept a proposal made to you, or keep a deal of yours that came back to
@@ -185,7 +185,9 @@ pub struct AcceptTradeOffer {
 /// Done with this trade round: what you did goes to the table once every
 /// trader has ended theirs (docs/trade-dialog-design.md, step 5).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct EndTradeRound;
+pub struct EndTradeRound {
+    pub round: u32,
+}
 
 /// Commit the real cards for your side of an accepted offer (the hidden
 /// slots may be anything, honest bluff included — rule 28.3).
@@ -286,8 +288,11 @@ pub struct NetTradeOffer {
     pub creator: GameFaction,
     pub target: Option<GameFaction>,
     pub accepted_by: Option<GameFaction>,
-    /// True once `accepted_by` is set and both sides still need to commit
-    /// real cards — the settlement step.
+    pub awaiting_maker: bool,
+    /// Only the responding player sees their pending answer.
+    pub requested: bool,
+    /// Only this seat's available cards, excluding other bound deals.
+    pub payment_hand: Option<Vec<(TradeCard, usize)>>,
     pub settling: bool,
     pub offering_guaranteed: Vec<(TradeCard, usize)>,
     pub offering_hidden_count: usize,
@@ -298,10 +303,13 @@ pub struct NetTradeOffer {
     pub wanting_hidden_count: usize,
 }
 
-/// Every currently-open trade offer, broadcast whenever any of them changes
-/// (created/accepted/settled/withdrawn) — mirrors `GET /trade`'s shape in
-/// the agent API.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+/// A seat-specific snapshot. Unpublished proposals and payments are private.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
 pub struct TradeOffersView {
+    pub round: u32,
+    pub settling: bool,
+    /// Legal recipients after applying the round reply limit.
+    pub partners: Vec<GameFaction>,
+    pub waiting: Vec<GameFaction>,
     pub offers: Vec<NetTradeOffer>,
 }

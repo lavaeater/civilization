@@ -61,35 +61,35 @@ joining with the same name. Fixed with a per-seat reconnect secret:
   not a determined attacker. Good enough for "invite friends," not for a
   public server with strangers.
 
-### Trade over the network (26-08-29)
+### Trade over the network
 
-Three new dedicated messages, not `SubmitMove` picks — the guaranteed-card
-selections are free-form input, not a choice from an enumerated move list,
-same reasoning as the agent API's dedicated `/trade/*` endpoints, which this
-mirrors closely (right down to reusing the same `OpenTradeOffer` model and
-methods — `is_valid`, `accept`, `settle_creator`/`settle_acceptor`):
+Build the web client and server from the same revision. The round-aware
+messages use protocol ID `0xC1_71_20_27`. Older clients need a refresh after
+deployment. See the [four- and five-player rehearsal](online-playtest.md).
 
-- `ProposeTradeOffer { offering_guaranteed, offering_hidden_count,
-  wanting_guaranteed, wanting_hidden_count, target }` → spawns a validated
-  `OpenTradeOffer`, silently dropped server-side if it fails `is_valid()`
-  (rule 28.3: exactly 2 guaranteed cards, ≥3 total, per side).
-- `AcceptTradeOffer { offer }`.
-- `SettleTradeOffer { offer, cards }` — either party's actual cards; the
-  hidden slots may be anything, honest bluff included.
-- Server broadcasts `TradeOffersView` (every open offer, hidden slots as
-  counts only — never identities) to everyone whenever any offer changes,
-  and pushes it to a (re)joining client alongside the existing phase/board/
-  hand sync. Mirrors `GET /trade`'s shape in the agent API.
+- `ProposeTradeOffer` names a trading partner, two commodity cards on
+  each side and at least one hidden card each. Both named cards can be
+  the same type. The sender can make a nonbinding claim about the extras.
+- `TradeOffersView` is private to each connection. Everyone sees the table
+  after the round closes. Only the maker sees a newly posted offer, and
+  only the responding player sees their pending answer. The view includes
+  the round, eligible partners and factions still deciding or paying.
+- `AcceptTradeOffer` requests a deal or confirms one returned to its maker.
+  `EndTradeRound` submits the player's decisions for that round. The rules
+  engine resolves competing commitments together. Remote planning times
+  out after 120 seconds.
+- `SettleTradeOffer` commits the named cards and exactly the required
+  extras. The server verifies ownership and reserves cards for other
+  bound deals. A disconnected player can rejoin and finish a payment.
+  Settlement waits for every payment and has no automatic fallback.
 
-**Client UI is deliberately simplified**, not a placeholder: both guaranteed
-slots on a side are the same card (2 of it) rather than two different named
-cards, picked by cycling through the 18 commodity types with a button rather
-than a proper picker widget; settlement always uses your entire real hand for
-both guaranteed and hidden slots rather than letting you choose exactly which
-cards to commit. This is a real, usable trade flow — not everything the rules
-allow, but everything needed to actually trade. See docs/roadmap.md's design
-sketch for where a richer UI (and the negotiation/counter-offer model) could
-go from here.
+For a manual CLI exchange with the debug fixture, start two or more
+`spike_client` processes. Egypt enters `offer Salt:2 1 Wine:2 1 Crete`.
+Everyone enters `end`. Crete enters `accept ID` using the displayed offer
+number. Everyone enters `end` again. Once payment is due, Egypt enters
+`settle ID Salt:2 Ochre` and Crete enters `settle ID Wine:2 Hides`.
+The CLI accepts commodity names. The browser also supports tradeable
+calamities in hidden slots.
 
 ### Verified live with a real two-client trade (26-08-29)
 

@@ -14,9 +14,10 @@
 //! phase, independent of `YourMoves`:
 //!
 //! ```text
-//! offer <give_card> <give_hidden> <want_card> <want_hidden> [target_faction]
+//! offer <give_card> <give_hidden> <want_card> <want_hidden> <target_faction>
 //! accept <offer_id>
-//! settle <offer_id>   # commits your entire current hand (guaranteed + hidden)
+//! end                 # submit this planning round
+//! settle <offer_id> Salt:2 Ochre
 //! ```
 
 use bevy::app::ScheduleRunnerPlugin;
@@ -56,10 +57,8 @@ struct AutoPlay(bool);
 #[derive(Resource, Default)]
 struct JoinToken(Option<String>);
 
-/// This client's own trade-card hand, kept in sync from `YourHand` so
-/// `settle <offer_id>` can commit it without the user retyping their cards.
 #[derive(Resource, Default)]
-struct MyHand(Vec<(TradeCard, usize)>);
+struct TradeRound(u32);
 
 /// Tracks the current phase from `PhaseChanged` so `--auto` can stay hands-off
 /// during Trade (auto-picking `StopTrading` the instant it's offered would
@@ -124,7 +123,7 @@ fn main() {
     app.insert_resource(AutoPlay(auto));
     app.insert_resource(JoinToken(token));
     app.insert_resource(WsUrl(ws_url));
-    app.init_resource::<MyHand>();
+    app.init_resource::<TradeRound>();
     app.init_resource::<CurrentPhase>();
 
     app.add_systems(Startup, connect);
@@ -200,7 +199,7 @@ fn receive_messages(
     mut trade_offers: Query<&mut MessageReceiver<TradeOffersView>>,
     mut submit: Query<&mut MessageSender<SubmitMove>>,
     auto_play: Res<AutoPlay>,
-    mut my_hand: ResMut<MyHand>,
+    mut round: ResMut<TradeRound>,
     mut current_phase: ResMut<CurrentPhase>,
 ) {
     for mut receiver in hands.iter_mut() {
@@ -218,11 +217,17 @@ fn receive_messages(
                     cards.join(", ")
                 }
             );
-            my_hand.0 = msg.cards;
         }
     }
     for mut receiver in trade_offers.iter_mut() {
         for msg in receiver.receive() {
+            round.0 = msg.round;
+            println!(
+                "Trade round {} {} waiting {:?}",
+                msg.round,
+                if msg.settling { "settling" } else { "planning" },
+                msg.waiting
+            );
             if msg.offers.is_empty() {
                 println!("Trade offers: (none open)");
                 continue;
@@ -237,7 +242,15 @@ fn receive_messages(
                 let accepted = offer
                     .accepted_by
                     .map_or(String::new(), |a| format!(" — accepted by {a}"));
-                let settling = if offer.settling { " [settling]" } else { "" };
+                let settling = if offer.payment_hand.is_some() {
+                    " [payment due]"
+                } else if offer.requested {
+                    " [requested]"
+                } else if offer.settling {
+                    " [settling]"
+                } else {
+                    ""
+                };
                 println!(
                     "  #{} {} offers {} for {} (to {}){}{}",
                     offer.id.0, offer.creator, offering, wanting, target, accepted, settling
@@ -303,7 +316,7 @@ fn receive_messages(
             if auto_play.0 && current_phase.0 == Some(NetPhase::Trade) {
                 println!(
                     "⚙ auto-play pauses during Trade — use offer/accept/settle, \
-                     then submit the StopTrading move index manually when done."
+                     then type end to submit the round."
                 );
             } else if auto_play.0 {
                 // Build cities when possible (cities draw trade cards →
@@ -467,7 +480,8 @@ fn submit_typed_input(
     mut propose_senders: Query<&mut MessageSender<ProposeTradeOffer>>,
     mut accept_senders: Query<&mut MessageSender<AcceptTradeOffer>>,
     mut settle_senders: Query<&mut MessageSender<SettleTradeOffer>>,
-    my_hand: Res<MyHand>,
+    round: Res<TradeRound>,
+    mut end: Query<&mut MessageSender<EndTradeRound>>,
 ) {
     let Ok(lines) = stdin.0.lock() else { return };
     while let Ok(line) = lines.try_recv() {
@@ -475,6 +489,11 @@ fn submit_typed_input(
         let Some(first) = parts.next() else { continue };
 
         match first {
+            "end" => {
+                for mut sender in &mut end {
+                    sender.send::<ControlChannel>(EndTradeRound { round: round.0 });
+                }
+            }
             "offer" => {
                 let (Some(give), Some(give_hidden), Some(want), Some(want_hidden)) = (
                     parts.next().and_then(parse_card_token),
@@ -483,13 +502,17 @@ fn submit_typed_input(
                     parts.next().and_then(|t| t.parse::<usize>().ok()),
                 ) else {
                     println!(
-                        "Usage: offer <give_card[:count]> <give_hidden> <want_card[:count]> <want_hidden> [target_faction]"
+                        "Usage: offer <give_card[:count]> <give_hidden> <want_card[:count]> <want_hidden> <target_faction>"
                     );
                     continue;
                 };
-                let target = parts.next().and_then(parse_faction);
+                let Some(target) = parts.next().and_then(parse_faction) else {
+                    println!("Specify a target faction");
+                    continue;
+                };
                 for mut sender in propose_senders.iter_mut() {
                     sender.send::<ControlChannel>(ProposeTradeOffer {
+                        round: round.0,
                         offering_guaranteed: vec![give],
                         offering_hidden_count: give_hidden,
                         offering_claimed: vec![],
@@ -514,16 +537,19 @@ fn submit_typed_input(
             }
             "settle" => {
                 let Some(Ok(id)) = parts.next().map(str::parse::<u64>) else {
-                    println!("Usage: settle <offer_id>  (commits your whole current hand)");
+                    println!("Usage: settle <offer_id> Card:2 Card");
+                    continue;
+                };
+                let Some(cards) = parts.map(parse_card_token).collect::<Option<Vec<_>>>() else {
                     continue;
                 };
                 for mut sender in settle_senders.iter_mut() {
                     sender.send::<ControlChannel>(SettleTradeOffer {
                         offer: NetOfferId(id),
-                        cards: my_hand.0.clone(),
+                        cards: cards.clone(),
                     });
                 }
-                println!("→ settled offer #{id} with your current hand");
+                println!("→ settled offer #{id} with {cards:?}");
             }
             _ => {
                 let Ok(move_index) = first.parse::<usize>() else {
