@@ -11,6 +11,7 @@
 use crate::GameState;
 use adv_civ_protocol::*;
 use base64::Engine;
+use bevy::input::touch::TouchPhase;
 use bevy::prelude::*;
 use core::net::SocketAddr;
 use core::time::Duration;
@@ -169,6 +170,7 @@ pub struct NetGame {
     pub lobby: Option<LobbyState>,
     pub phase: Option<NetPhase>,
     pub moves: Vec<(usize, NetGameMove)>,
+    move_page: usize,
     pub board: Option<GameStateView>,
     pub hand: Vec<(TradeCard, usize)>,
     pub last_error: Option<String>,
@@ -300,6 +302,7 @@ impl Plugin for NetworkClientPlugin {
                     forward_submitted_moves,
                     forward_trade_actions,
                     spawn_net_map,
+                    frame_online_map,
                     handle_map_click,
                     update_net_map_labels,
                     refresh_map_highlights,
@@ -572,8 +575,6 @@ fn spawn_net_map(
     maps: Res<Assets<crate::civilization::Map>>,
     textures: Res<crate::loading::TextureAssets>,
     mut state: ResMut<NetMapState>,
-    mut camera: Query<(&mut Transform, &mut Projection), With<crate::civilization::GameCamera>>,
-    windows: Query<&Window>,
 ) {
     if state.spawned {
         return;
@@ -609,21 +610,35 @@ fn spawn_net_map(
         ));
     }
 
-    // Frame the whole map (static view; manual camera work comes later).
-    if let Ok((mut transform, mut projection)) = camera.single_mut() {
-        transform.translation = MAP_CENTER;
-        let window_size = windows
-            .iter()
-            .next()
-            .map_or(Vec2::new(1920.0, 1080.0), |w| {
-                Vec2::new(w.resolution.width(), w.resolution.height())
-            });
-        if let Projection::Orthographic(ortho) = &mut *projection {
-            ortho.scale = (MAP_SIZE.x / window_size.x).max(MAP_SIZE.y / window_size.y) * 1.05;
-        }
-    }
     state.spawned = true;
     info!("Online map view ready ({} areas)", map.areas.len());
+}
+
+fn map_frame(size: Vec2) -> (Vec3, f32) {
+    let width = (size.x - PANEL_WIDTH).max(1.0);
+    let scale = (MAP_SIZE.x / width).max(MAP_SIZE.y / size.y.max(1.0)) * 1.05;
+    // Shift the camera right by half the panel, in world units.
+    (MAP_CENTER + Vec3::X * PANEL_WIDTH * scale * 0.5, scale)
+}
+
+fn frame_online_map(
+    mut camera: Query<(&mut Transform, &mut Projection), With<crate::civilization::GameCamera>>,
+    windows: Query<&Window>,
+) {
+    let Ok(window) = windows.single() else { return };
+    let Ok((mut transform, mut projection)) = camera.single_mut() else {
+        return;
+    };
+    let (center, scale) = map_frame(Vec2::new(window.width(), window.height()));
+    if transform.translation != center {
+        transform.translation = center;
+    }
+    if let Projection::Orthographic(ortho) = projection.as_ref()
+        && ortho.scale != scale
+        && let Projection::Orthographic(ortho) = &mut *projection
+    {
+        ortho.scale = scale;
+    }
 }
 
 fn update_net_map_labels(net: Res<NetGame>, mut labels: Query<(&NetMapLabel, &mut Text2d)>) {
@@ -741,26 +756,71 @@ fn resolve_map_click(
     }
 }
 
-/// Translate a left click on the map into a move submission. Single-area
-/// moves submit on one click; movement moves use source→target two-click.
-/// The side-panel buttons remain available for non-spatial moves.
+const MOVES_PER_PAGE: usize = 6;
+
+/// Only commit on release. Once a drag or a second finger is seen, the
+/// whole gesture is ineligible, even if it ends back at the starting point.
+#[derive(Default)]
+struct MapTap {
+    fingers: Vec<u64>,
+    origin: Option<Vec2>,
+}
+
+impl MapTap {
+    fn update(&mut self, touch: &TouchInput, panel_left: f32) -> Option<Vec2> {
+        let pos = touch.position;
+        match touch.phase {
+            TouchPhase::Started => {
+                self.origin = (self.fingers.is_empty() && pos.x < panel_left).then_some(pos);
+                self.fingers.push(touch.id);
+            }
+            TouchPhase::Moved | TouchPhase::Ended | TouchPhase::Canceled => {
+                if !self.fingers.contains(&touch.id) {
+                    return None;
+                }
+                if pos.x >= panel_left || self.origin.is_some_and(|p| p.distance(pos) > 12.0) {
+                    self.origin = None;
+                }
+                if touch.phase != TouchPhase::Moved {
+                    self.fingers.retain(|id| *id != touch.id);
+                    if touch.phase == TouchPhase::Ended {
+                        return self.origin.take().map(|_| pos);
+                    }
+                    self.origin = None;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Mouse clicks and single-finger taps share the same logical coordinates.
 fn handle_map_click(
     mouse: Res<ButtonInput<MouseButton>>,
+    mut touches: MessageReader<TouchInput>,
+    mut tap: Local<MapTap>,
     windows: Query<&Window>,
     camera_q: Query<(&Camera, &GlobalTransform), With<crate::civilization::GameCamera>>,
     map_state: Res<NetMapState>,
     mut net: ResMut<NetGame>,
     mut submit: MessageWriter<SubmitNetMove>,
 ) {
-    if !mouse.just_pressed(MouseButton::Left) || net.moves.is_empty() {
-        return;
-    }
     let Ok(window) = windows.single() else { return };
-    let Some(cursor) = window.cursor_position() else {
-        return;
-    };
-    // Clicks over the side panel belong to its buttons, not the map.
-    if cursor.x >= window.width() - PANEL_WIDTH {
+    let panel_left = window.width() - PANEL_WIDTH;
+    let touching = !touches.is_empty() || !tap.fingers.is_empty();
+    let mut cursor = None;
+    for touch in touches.read() {
+        let point = tap.update(touch, panel_left);
+        if net.moves.is_empty() {
+            tap.origin = None;
+        }
+        cursor = cursor.or(point);
+    }
+    if !touching && mouse.just_pressed(MouseButton::Left) {
+        cursor = window.cursor_position();
+    }
+    let Some(cursor) = cursor else { return };
+    if net.moves.is_empty() || cursor.x >= panel_left {
         return;
     }
     let Ok((camera, cam_tf)) = camera_q.single() else {
@@ -929,6 +989,7 @@ fn receive_net_messages(
     }
     for mut receiver in &mut moves {
         for msg in receiver.receive() {
+            net.move_page = 0;
             net.moves = msg.moves;
             net.selected_source = None;
             net.touch();
@@ -1040,7 +1101,7 @@ fn rebuild_online_ui(
         .absolute_position()
         .right(px(0.0))
         .top(px(0.0))
-        .width(px(460.0))
+        .width(px(PANEL_WIDTH))
         .height_percent(100.0)
         .display_flex()
         .flex_column()
@@ -1115,29 +1176,42 @@ fn rebuild_online_ui(
             .any(|(_, m)| single_target_area(m).is_some() || move_endpoints(m).is_some());
         if map_clickable {
             let hint = match net.selected_source {
-                Some(_) => "Click a green target on the map (or empty sea to cancel).",
-                None => "Click a highlighted area on the map, or a button below.",
+                Some(_) => "Tap or click a green target on the map (or empty sea to cancel).",
+                None => "Tap or click a highlighted area on the map, or a button below.",
             };
             ui.add_text_child(hint, Some(TextStyle::size(14.0)));
         }
-        for (index, game_move) in net.moves.iter().take(12) {
+        let pages = net.moves.len().div_ceil(MOVES_PER_PAGE);
+        if pages > 1 {
+            let page = net.move_page;
+            ui.add_button_observe(
+                format!("More moves (page {} of {pages})", page + 1),
+                |btn| {
+                    btn.size(px(420.0), px(44.0)).font_size(16.0);
+                },
+                move |_: On<bevy::ui_widgets::Activate>, mut net: ResMut<NetGame>| {
+                    net.move_page = (page + 1) % pages;
+                    net.touch();
+                },
+            );
+        }
+        for (index, game_move) in net
+            .moves
+            .iter()
+            .skip(net.move_page * MOVES_PER_PAGE)
+            .take(MOVES_PER_PAGE)
+        {
             let index = *index;
             let label = describe_net_move(game_move);
             ui.add_button_observe(
                 label,
                 |btn| {
-                    btn.size(px(420.0), px(36.0)).font_size(16.0);
+                    btn.size(px(420.0), px(44.0)).font_size(16.0);
                 },
                 move |_: On<bevy::ui_widgets::Activate>,
                       mut writer: MessageWriter<SubmitNetMove>| {
                     writer.write(SubmitNetMove(index));
                 },
-            );
-        }
-        if net.moves.len() > 12 {
-            ui.add_text_child(
-                format!("…and {} more", net.moves.len() - 12),
-                Some(TextStyle::size(14.0)),
             );
         }
     }
@@ -1498,6 +1572,52 @@ fn describe_net_move(game_move: &NetGameMove) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn online_map_fits_beside_panel_after_rotation() {
+        for size in [
+            Vec2::new(1024.0, 768.0),
+            Vec2::new(768.0, 1024.0),
+            Vec2::new(1920.0, 720.0),
+        ] {
+            let (camera, scale) = map_frame(size);
+            let center = size * 0.5 + (MAP_CENTER - camera).truncate() / scale;
+            let half = MAP_SIZE * 0.5 / scale;
+            assert!(center.x >= half.x && center.x + half.x <= size.x - PANEL_WIDTH);
+            assert!(center.y >= half.y && center.y + half.y <= size.y);
+        }
+    }
+
+    #[test]
+    fn map_taps_require_an_uninterrupted_single_finger_release() {
+        use TouchPhase::{Canceled, Ended, Moved, Started};
+        let mut tap = MapTap::default();
+        let mut send = |id, phase, x| {
+            tap.update(
+                &TouchInput {
+                    id,
+                    phase,
+                    position: Vec2::new(x, 20.0),
+                    window: Entity::PLACEHOLDER,
+                    force: None,
+                },
+                500.0,
+            )
+        };
+        assert_eq!(send(1, Started, 100.0), None);
+        assert_eq!(send(1, Ended, 104.0), Some(Vec2::new(104.0, 20.0)));
+        send(1, Started, 100.0);
+        send(1, Moved, 140.0);
+        assert_eq!(send(1, Ended, 100.0), None);
+        send(1, Started, 501.0);
+        assert_eq!(send(1, Ended, 499.0), None);
+        send(1, Started, 100.0);
+        send(2, Started, 120.0);
+        assert_eq!(send(2, Ended, 120.0), None);
+        assert_eq!(send(1, Ended, 100.0), None);
+        send(1, Started, 100.0);
+        assert_eq!(send(1, Canceled, 100.0), None);
+    }
 
     fn pop_exp(area: i32) -> NetGameMove {
         NetGameMove::PopulationExpansion {
