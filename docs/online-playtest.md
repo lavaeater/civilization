@@ -11,6 +11,7 @@ cargo test -p adv_civ_server --bin adv_civ_server
 cargo check -p adv_civ --target wasm32-unknown-unknown
 cargo build -p adv_civ_server --bins -p civ_lobby
 python3 scripts/online_smoke.py
+python3 scripts/online_smoke.py --normal
 ```
 
 The script starts a temporary lobby and creates 4/4 and 5/5 games. Each
@@ -21,6 +22,11 @@ hands on the first turn. Release builds exclude this fixture.
 The clients make two simultaneous deals, attempt an oversized payment,
 rejoin during settlement and verify the resulting hands. They finish two
 quiet trade phases, reach game round four and reconnect the final seat.
+The separate `--normal` run disables the fixture. Clients split stacks, try
+to build cities and end trade rounds without making offers. They must reach
+game round nine and reconnect with the same faction. Map and card draws
+vary. Both runs check the server log for errors and unaccounted tokens
+and report how many city builds the players submitted.
 Keep the printed log directory private because it contains player hands.
 
 ## Trading with the debug fixture
@@ -68,7 +74,9 @@ compare with the server log. Avoid sharing tokens or private hands.
 
 Start in landscape. Test setup buttons, keyboard entry and joining via link.
 Tap a highlighted area once. For movement, tap a source then a destination.
-Tap empty sea to cancel. Check that dragging, using two fingers or tapping
+Tap empty sea to cancel a source selection. When several tokens can move,
+adjust the count in the panel. Test **Cancel** first, then move one token
+and check that the rest stay behind. Check that dragging, using two fingers or tapping
 a panel button never submits a map move. Rotate and repeat near both edges.
 Background Safari and return. If the connection dropped, tap **Reconnect**
 and verify that the same seat and actions return.

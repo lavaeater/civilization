@@ -66,6 +66,60 @@ struct TradeRound(u32);
 #[derive(Resource, Default)]
 struct CurrentPhase(Option<NetPhase>);
 
+/// Exercise a real split each movement phase. Spread into empty areas until
+/// a friendly stack can reach six, then concentrate for city construction.
+#[derive(Resource, Default)]
+struct Expansion {
+    enabled: bool,
+    moved: bool,
+    faction: Option<GameFaction>,
+    areas: Vec<AreaView>,
+}
+
+impl Expansion {
+    fn pick(&self, moves: &[(usize, NetGameMove)]) -> Option<SubmitMove> {
+        if !self.enabled || self.moved {
+            return None;
+        }
+        let me = self.faction?;
+        moves
+            .iter()
+            .filter_map(|(index, action)| {
+                let NetGameMove::Movement {
+                    target, max_tokens, ..
+                } = action
+                else {
+                    return None;
+                };
+                let area = self.areas.iter().find(|a| a.area == *target)?;
+                if area.city.is_some() || *max_tokens < 2 {
+                    return None;
+                }
+                let n = area
+                    .population
+                    .iter()
+                    .find(|(f, _)| *f == me)
+                    .map_or(0, |(_, n)| *n);
+                let tokens = if n > 0 && n < 6 && 6 - n <= *max_tokens {
+                    6 - n
+                } else if area.population.is_empty() && area.max_population > 0 {
+                    1
+                } else {
+                    return None;
+                };
+                Some((
+                    (n > 0, area.max_population),
+                    SubmitMove {
+                        tokens: Some(tokens),
+                        ..SubmitMove::index(*index)
+                    },
+                ))
+            })
+            .max_by_key(|(score, _)| *score)
+            .map(|(_, m)| m)
+    }
+}
+
 fn main() {
     let name = std::env::args()
         .nth(1)
@@ -121,6 +175,10 @@ fn main() {
     app.insert_resource(PlayerName(name));
     app.insert_resource(StdinLines(Mutex::new(rx)));
     app.insert_resource(AutoPlay(auto));
+    app.insert_resource(Expansion {
+        enabled: std::env::args().any(|a| a == "--expand"),
+        ..default()
+    });
     app.insert_resource(JoinToken(token));
     app.insert_resource(WsUrl(ws_url));
     app.init_resource::<TradeRound>();
@@ -199,6 +257,7 @@ fn receive_messages(
     mut trade_offers: Query<&mut MessageReceiver<TradeOffersView>>,
     mut submit: Query<&mut MessageSender<SubmitMove>>,
     auto_play: Res<AutoPlay>,
+    mut expansion: ResMut<Expansion>,
     mut round: ResMut<TradeRound>,
     mut current_phase: ResMut<CurrentPhase>,
 ) {
@@ -260,6 +319,7 @@ fn receive_messages(
     }
     for mut receiver in accepted.iter_mut() {
         for msg in receiver.receive() {
+            expansion.faction = Some(msg.faction);
             println!("✓ Seated as {} ({})", msg.player_name, msg.faction);
         }
     }
@@ -275,6 +335,9 @@ fn receive_messages(
     for mut receiver in phases.iter_mut() {
         for msg in receiver.receive() {
             println!("— Phase: {:?} —", msg.phase);
+            if current_phase.0 != Some(msg.phase) {
+                expansion.moved = false;
+            }
             current_phase.0 = Some(msg.phase);
         }
     }
@@ -295,6 +358,7 @@ fn receive_messages(
                     pops.join(" ")
                 );
             }
+            expansion.areas = msg.areas;
             for player in &msg.players {
                 println!(
                     "  {} ({}) — {} tokens in stock",
@@ -319,6 +383,18 @@ fn receive_messages(
                      then type end to submit the round."
                 );
             } else if auto_play.0 {
+                if let Some(action) = expansion.pick(&msg.moves) {
+                    expansion.moved = true;
+                    println!(
+                        "Expansion move {} with {} token(s)",
+                        action.move_index,
+                        action.tokens.unwrap_or_default()
+                    );
+                    for mut sender in &mut submit {
+                        sender.send::<ControlChannel>(action.clone());
+                    }
+                    continue;
+                }
                 // Build cities when possible (cities draw trade cards →
                 // exercises the hidden-info path), otherwise wrap the phase
                 // up, otherwise take whatever is first.

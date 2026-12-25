@@ -11,7 +11,7 @@ use crate::civilization::game_moves::{AvailableMoves, GameMove};
 use crate::civilization::{
     CivCardName, PlayerCivilizationCards, PlayerShips, SHIP_CAPACITY, ShipVoyages, ship_range,
 };
-use crate::stupid_ai::IsHuman;
+use crate::stupid_ai::{AgentControlled, IsHuman};
 use bevy::prelude::*;
 use bevy::ui_widgets::Activate;
 use lava_ui_builder::{ButtonTheme, LavaTheme, TextStyle, UIBuilder};
@@ -22,6 +22,7 @@ pub fn setup_human_movement_options(
         (Entity, &AvailableMoves),
         (
             With<IsHuman>,
+            Without<AgentControlled>,
             With<PerformingMovement>,
             Added<AvailableMoves>,
         ),
@@ -64,6 +65,7 @@ pub fn spawn_movement_controls_ui(
         Entity,
         (
             With<IsHuman>,
+            Without<AgentControlled>,
             With<PerformingMovement>,
             Added<AvailableMoves>,
         ),
@@ -410,7 +412,14 @@ pub fn update_source_area_display(
 pub fn cleanup_movement_ui(
     mut commands: Commands,
     ui_query: Query<Entity, With<MovementUiRoot>>,
-    human_players: Query<Entity, (With<IsHuman>, With<PerformingMovement>)>,
+    human_players: Query<
+        Entity,
+        (
+            With<IsHuman>,
+            Without<AgentControlled>,
+            With<PerformingMovement>,
+        ),
+    >,
     mut selection_state: ResMut<MovementSelectionState>,
 ) {
     // If no human player is performing movement, cleanup

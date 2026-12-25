@@ -10,14 +10,19 @@ use crate::civilization::concepts::map::camera_focus::{
 };
 use crate::civilization::game_moves::{AvailableMoves, GameMove};
 use crate::civilization::ui::{ButtonActivated, game_button};
-use crate::stupid_ai::IsHuman;
+use crate::stupid_ai::{AgentControlled, IsHuman};
 use bevy::prelude::*;
 
 /// System to detect when human player has city construction options and populate the selection state
 pub fn setup_human_city_construction_options(
     human_players: Query<
         (Entity, &AvailableMoves),
-        (With<IsHuman>, With<IsBuilding>, Added<AvailableMoves>),
+        (
+            With<IsHuman>,
+            Without<AgentControlled>,
+            With<IsBuilding>,
+            Added<AvailableMoves>,
+        ),
     >,
     mut selection_state: ResMut<CityConstructionSelectionState>,
 ) {
@@ -43,7 +48,15 @@ pub fn setup_human_city_construction_options(
 /// System to draw a highlight on the currently focused build site using Gizmos
 pub fn draw_city_construction_highlight(
     mut gizmos: Gizmos,
-    human_players: Query<Entity, (With<IsHuman>, With<IsBuilding>, With<AvailableMoves>)>,
+    human_players: Query<
+        Entity,
+        (
+            With<IsHuman>,
+            Without<AgentControlled>,
+            With<IsBuilding>,
+            With<AvailableMoves>,
+        ),
+    >,
     area_transforms: Query<&Transform, With<GameArea>>,
     selection_state: Res<CityConstructionSelectionState>,
 ) {
@@ -99,7 +112,15 @@ pub fn handle_city_construction_button_clicks(
 /// System to spawn the city construction controls UI when human player has build options
 pub fn spawn_city_construction_controls_ui(
     mut commands: Commands,
-    human_players: Query<Entity, (With<IsHuman>, With<IsBuilding>, Added<AvailableMoves>)>,
+    human_players: Query<
+        Entity,
+        (
+            With<IsHuman>,
+            Without<AgentControlled>,
+            With<IsBuilding>,
+            Added<AvailableMoves>,
+        ),
+    >,
     existing_ui: Query<Entity, With<CityConstructionUiRoot>>,
     asset_server: Res<AssetServer>,
 ) {
@@ -303,7 +324,7 @@ pub fn update_build_site_display(
 pub fn cleanup_city_construction_ui(
     mut commands: Commands,
     ui_query: Query<Entity, With<CityConstructionUiRoot>>,
-    human_players: Query<Entity, (With<IsHuman>, With<IsBuilding>)>,
+    human_players: Query<Entity, (With<IsHuman>, Without<AgentControlled>, With<IsBuilding>)>,
     mut selection_state: ResMut<CityConstructionSelectionState>,
 ) {
     if human_players.is_empty() {

@@ -1,5 +1,6 @@
 """Rehearse four and five human seats locally with independent protocol clients."""
 
+import argparse
 import json
 import os
 import re
@@ -127,7 +128,57 @@ def trade(clients, count, logs, reconnect):
           flush=True)
 
 
-def rehearse(count, logs):
+def play_normal_turns(clients, count, logs, status, advanced):
+    """Use normal starting hands and let the CLI split stacks and build cities."""
+    paths = [logs / f"{count}-Tester{i+1}.log" for i in range(count)]
+    offsets = [0] * count
+    planning = [0] * count
+    moved = set()
+
+    def poll():
+        for i, client in enumerate(clients):
+            if client.poll() is not None:
+                raise RuntimeError(f"Client exited: {paths[i]}")
+            with paths[i].open("rb") as stream:
+                stream.seek(offsets[i])
+                for raw in stream:
+                    if not raw.endswith(b"\n"):
+                        break
+                    offsets[i] += len(raw)
+                    line = raw.decode()
+                    if "rejected:" in line:
+                        raise RuntimeError(f"Seat {i+1}: {line}")
+                    if line.startswith("Expansion move "):
+                        moved.add(i)
+                    match = re.match(r"Trade round (\d+) planning", line)
+                    if match and int(match[1]) != planning[i]:
+                        planning[i] = int(match[1])
+                        if planning[i]:
+                            client.stdin.write(b"end\n")
+                            client.stdin.flush()
+        return status()
+
+    wait_for(poll, advanced, seconds=90)
+    if len(moved) != count:
+        raise RuntimeError(f"Only {len(moved)} of {count} seats attempted movement")
+
+
+def check_server_log(path, count, normal):
+    """The game records each player's token accounting at round start."""
+    text = path.read_text()
+    if " ERROR " in text or "panicked at" in text:
+        raise RuntimeError(f"Game server reported errors in {path}")
+    balances = re.findall(r"tokens=(\d+) accounted=(\d+)", text)
+    if len(balances) < count * (8 if normal else 3):
+        raise RuntimeError(f"Missing round-start token counts in {path}")
+    if any(total != accounted for total, accounted in balances):
+        raise RuntimeError(f"Unaccounted tokens in {path}")
+    builds = text.count("submits: CityConstruction(")
+    print(f"{len(balances)} balanced player snapshots, {builds} city build commands",
+          flush=True)
+
+
+def rehearse(count, logs, normal):
     game = api("/api/games", {"total_players": count, "human_seats": count})
     base = game["api_base"]
     clients = []
@@ -140,7 +191,7 @@ def rehearse(count, logs):
         suffix = "-rejoin" if token else ""
         with (logs / f"{count}-{name}{suffix}.log").open("w") as log:
             clients.append(subprocess.Popen(
-                [BIN / "spike_client", name, "--auto", "--token",
+                [BIN / "spike_client", name, "--auto", *(["--expand"] if normal else []), "--token",
                  join["connect_token"], "--ws", join["ws_url"]],
                 stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
             ))
@@ -159,7 +210,7 @@ def rehearse(count, logs):
             if any(s[key] != count for key in
                    ("total_players", "human_seats", "joined", "connected")):
                 raise RuntimeError(f"Unexpected seat counts: {s}")
-            return s["started"] and s["round"] >= 4
+            return s["started"] and s["round"] >= (9 if normal else 4)
 
         def reconnect(i):
             stop(clients[i])
@@ -169,8 +220,11 @@ def rehearse(count, logs):
             wait_for(status, lambda s: s["connected"] == count)
             return logs / f"{count}-Tester{i+1}-rejoin.log"
 
-        trade(clients, count, logs, reconnect)
-        state = wait_for(status, advanced, seconds=60)
+        if normal:
+            play_normal_turns(clients, count, logs, status, advanced)
+        else:
+            trade(clients, count, logs, reconnect)
+            wait_for(status, advanced, seconds=60)
         restored_path = reconnect(count - 1)
         state = status()
         if not advanced(state):
@@ -184,6 +238,7 @@ def rehearse(count, logs):
         restored = wait_for(lambda: seat(restored_path), bool)
         if original != restored:
             raise RuntimeError(f"Seat changed from {original} to {restored}")
+        check_server_log(logs / game["code"] / "server.log", count, normal)
         print(f"{count} seats and reconnect passed: {state}", flush=True)
     finally:
         for client in clients:
@@ -191,12 +246,16 @@ def rehearse(count, logs):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--normal", action="store_true",
+                        help="Play eight turns with normal hands and active movement")
+    normal = parser.parse_args().normal
     logs = Path(tempfile.mkdtemp(prefix="civ-online-"))
     print(f"Session logs: {logs}", flush=True)
     env = dict(os.environ, LOBBY_PORT="18080", GAME_PORT_BASE="18100",
                GAMES_DIR=str(logs), GAME_BIN=str(BIN / "adv_civ_server"),
                PUBLIC_WS_BASE="ws://127.0.0.1:18080", PUBLIC_ADDR="127.0.0.1:18080",
-               BEVY_ASSET_ROOT=str(ROOT), CIV_TRADE_FIXTURE="1")
+               BEVY_ASSET_ROOT=str(ROOT), RUST_LOG="info", CIV_TRADE_FIXTURE="0" if normal else "1")
     with (logs / "lobby.log").open("w") as log:
         lobby = subprocess.Popen([BIN / "civ_lobby"], env=env, stdout=log, stderr=log)
     try:
@@ -210,7 +269,7 @@ def main():
 
         wait_for(healthy, bool)
         for count in (4, 5):
-            rehearse(count, logs)
+            rehearse(count, logs, normal)
     finally:
         stop(lobby)
 

@@ -8,7 +8,7 @@ use crate::civilization::concepts::map::camera_focus::{
 };
 use crate::civilization::game_moves::{AvailableMoves, GameMove};
 use crate::civilization::ui::{ButtonActivated, game_button};
-use crate::stupid_ai::IsHuman;
+use crate::stupid_ai::{AgentControlled, IsHuman};
 use bevy::prelude::*;
 
 /// System to detect when the human player has cities they must reduce and
@@ -17,7 +17,12 @@ use bevy::prelude::*;
 pub fn setup_human_city_support_options(
     human_players: Query<
         (Entity, &AvailableMoves),
-        (With<IsHuman>, With<HasTooManyCities>, Added<AvailableMoves>),
+        (
+            With<IsHuman>,
+            Without<AgentControlled>,
+            With<HasTooManyCities>,
+            Added<AvailableMoves>,
+        ),
     >,
     mut selection_state: ResMut<CitySupportSelectionState>,
 ) {
@@ -51,7 +56,15 @@ pub fn setup_human_city_support_options(
 /// System to draw a highlight on the currently focused city using Gizmos
 pub fn draw_city_support_highlight(
     mut gizmos: Gizmos,
-    human_players: Query<Entity, (With<IsHuman>, With<HasTooManyCities>, With<AvailableMoves>)>,
+    human_players: Query<
+        Entity,
+        (
+            With<IsHuman>,
+            Without<AgentControlled>,
+            With<HasTooManyCities>,
+            With<AvailableMoves>,
+        ),
+    >,
     area_transforms: Query<&Transform, With<GameArea>>,
     selection_state: Res<CitySupportSelectionState>,
 ) {
@@ -105,7 +118,15 @@ pub fn handle_city_support_button_clicks(
 /// cities they must choose from to reduce.
 pub fn spawn_city_support_controls_ui(
     mut commands: Commands,
-    human_players: Query<Entity, (With<IsHuman>, With<HasTooManyCities>, Added<AvailableMoves>)>,
+    human_players: Query<
+        Entity,
+        (
+            With<IsHuman>,
+            Without<AgentControlled>,
+            With<HasTooManyCities>,
+            Added<AvailableMoves>,
+        ),
+    >,
     existing_ui: Query<Entity, With<CitySupportUiRoot>>,
     asset_server: Res<AssetServer>,
 ) {
@@ -288,7 +309,14 @@ pub fn update_city_support_site_display(
 pub fn cleanup_city_support_ui(
     mut commands: Commands,
     ui_query: Query<Entity, With<CitySupportUiRoot>>,
-    human_players: Query<Entity, (With<IsHuman>, With<HasTooManyCities>)>,
+    human_players: Query<
+        Entity,
+        (
+            With<IsHuman>,
+            Without<AgentControlled>,
+            With<HasTooManyCities>,
+        ),
+    >,
     mut selection_state: ResMut<CitySupportSelectionState>,
 ) {
     if human_players.is_empty() {

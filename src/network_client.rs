@@ -176,6 +176,7 @@ pub struct NetGame {
     pub phase: Option<NetPhase>,
     pub moves: Vec<(usize, NetGameMove)>,
     move_page: usize,
+    token_choice: Option<TokenChoice>,
     pub board: Option<GameStateView>,
     pub hand: Vec<(TradeCard, usize)>,
     pub last_error: Option<String>,
@@ -197,7 +198,10 @@ impl NetGame {
 
 /// Written by move buttons, drained into the lightyear sender.
 #[derive(Message)]
-pub struct SubmitNetMove(pub usize);
+enum SubmitNetMove {
+    Choose(usize),
+    Confirm(TokenChoice),
+}
 
 /// Written by the "Propose Offer" button, drained into the lightyear sender.
 #[derive(Message)]
@@ -809,7 +813,7 @@ fn handle_map_click(
         cursor = window.cursor_position();
     }
     let Some(cursor) = cursor else { return };
-    if net.moves.is_empty() || cursor.x >= panel_left {
+    if net.token_choice.is_some() || net.moves.is_empty() || cursor.x >= panel_left {
         return;
     }
     let Ok((camera, cam_tf)) = camera_q.single() else {
@@ -832,7 +836,7 @@ fn handle_map_click(
 
     match resolve_map_click(&net.moves, net.selected_source, clicked) {
         ClickOutcome::Submit(idx) => {
-            submit.write(SubmitNetMove(idx));
+            submit.write(SubmitNetMove::Choose(idx));
             net.selected_source = None;
         }
         ClickOutcome::SetSource(source) => {
@@ -983,6 +987,7 @@ fn receive_net_messages(
     }
     for mut receiver in &mut phases {
         for msg in receiver.receive() {
+            net.token_choice = None;
             net.phase = Some(msg.phase);
             // Stale moves (and any in-progress selection) don't survive a
             // phase change.
@@ -993,6 +998,7 @@ fn receive_net_messages(
     }
     for mut receiver in &mut moves {
         for msg in receiver.receive() {
+            net.token_choice = None;
             net.move_page = 0;
             net.moves = msg.moves;
             net.selected_source = None;
@@ -1067,14 +1073,117 @@ fn forward_trade_actions(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TokenChoice {
+    index: usize,
+    count: usize,
+    max: usize,
+}
+
+impl TokenChoice {
+    fn new(index: usize, action: &NetGameMove) -> Option<Self> {
+        use NetGameMove::*;
+        let max = match action {
+            Movement { max_tokens, .. }
+            | AttackArea { max_tokens, .. }
+            | AttackCity { max_tokens, .. }
+            | ShipFerry { max_tokens, .. }
+            | PopulationExpansion { max_tokens, .. } => *max_tokens,
+            _ => return None,
+        };
+        // Start with the same count the server would use for a quick move.
+        (max > 1).then(|| Self {
+            index,
+            max,
+            count: if matches!(action, PopulationExpansion { .. }) {
+                max
+            } else {
+                max - 1
+            },
+        })
+    }
+
+    fn adjust(&mut self, delta: isize) {
+        self.count = self.count.saturating_add_signed(delta).clamp(1, self.max);
+    }
+}
+
+fn token_controls(ui: &mut UIBuilder, net: &NetGame, choice: TokenChoice) {
+    let Some((_, action)) = net.moves.iter().find(|(i, _)| *i == choice.index) else {
+        return;
+    };
+    ui.add_text_child(describe_net_move(action), Some(TextStyle::size(18.0)));
+    for (label, delta) in [("One more token", 1), ("One fewer token", -1)] {
+        ui.add_button_observe(
+            label,
+            |b| {
+                b.size(px(420.0), px(44.0)).font_size(18.0);
+            },
+            move |_: On<bevy::ui_widgets::Activate>, mut net: ResMut<NetGame>| {
+                if let Some(pick) = &mut net.token_choice {
+                    pick.adjust(delta);
+                    net.touch();
+                }
+            },
+        );
+    }
+    ui.add_button_observe(
+        format!("Confirm {} of {} tokens", choice.count, choice.max),
+        |b| {
+            b.size(px(420.0), px(44.0)).font_size(18.0);
+        },
+        move |_: On<bevy::ui_widgets::Activate>, mut out: MessageWriter<SubmitNetMove>| {
+            out.write(SubmitNetMove::Confirm(choice));
+        },
+    );
+    ui.add_button_observe(
+        "Cancel",
+        |b| {
+            b.size(px(420.0), px(44.0)).font_size(18.0);
+        },
+        |_: On<bevy::ui_widgets::Activate>, mut net: ResMut<NetGame>| {
+            net.token_choice = None;
+            net.selected_source = None;
+            net.touch();
+        },
+    );
+}
+
+impl NetGame {
+    fn choose_move(&mut self, request: &SubmitNetMove) -> Option<SubmitMove> {
+        match *request {
+            SubmitNetMove::Choose(index) if self.token_choice.is_none() => {
+                let (_, action) = self.moves.iter().find(|(i, _)| *i == index)?;
+                if let Some(choice) = TokenChoice::new(index, action) {
+                    self.token_choice = Some(choice);
+                    self.touch();
+                    return None;
+                }
+                Some(SubmitMove::index(index))
+            }
+            SubmitNetMove::Confirm(choice) if self.token_choice == Some(choice) => {
+                self.token_choice = None;
+                Some(SubmitMove {
+                    tokens: Some(choice.count),
+                    ..SubmitMove::index(choice.index)
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 fn forward_submitted_moves(
     mut submitted: MessageReader<SubmitNetMove>,
     mut senders: Query<&mut MessageSender<SubmitMove>>,
     mut net: ResMut<NetGame>,
 ) {
-    for SubmitNetMove(index) in submitted.read() {
+    for request in submitted.read() {
+        let Some(msg) = net.choose_move(request) else {
+            continue;
+        };
         for mut sender in &mut senders {
-            sender.send::<ControlChannel>(SubmitMove::index(*index));
+            sender.send::<ControlChannel>(msg.clone());
         }
         // Optimistic: hide the move list until the server answers with
         // fresh moves or a rejection.
@@ -1192,7 +1301,9 @@ fn rebuild_online_ui(
     }
 
     // ── Your moves ───────────────────────────────────────────────────────
-    if !net.moves.is_empty() && net.phase != Some(NetPhase::Trade) {
+    if let Some(choice) = net.token_choice {
+        token_controls(&mut ui, &net, choice);
+    } else if !net.moves.is_empty() && net.phase != Some(NetPhase::Trade) {
         ui.add_text_child("Your moves:", Some(TextStyle::size(20.0)));
         // Spatial hint: the map is the primary input; buttons are a fallback.
         let map_clickable = net
@@ -1235,7 +1346,7 @@ fn rebuild_online_ui(
                 },
                 move |_: On<bevy::ui_widgets::Activate>,
                       mut writer: MessageWriter<SubmitNetMove>| {
-                    writer.write(SubmitNetMove(index));
+                    writer.write(SubmitNetMove::Choose(index));
                 },
             );
         }
@@ -1442,6 +1553,32 @@ mod tests {
             target: AreaId(target),
             max_tokens: 3,
         }
+    }
+
+    #[test]
+    fn token_choice_is_bounded_and_confirmed_once() {
+        let mut net = NetGame {
+            moves: vec![(7, movement(3, 4)), (8, NetGameMove::EndMovement)],
+            ..default()
+        };
+        assert!(net.choose_move(&SubmitNetMove::Choose(7)).is_none());
+        let mut choice = net.token_choice.unwrap();
+        assert_eq!(choice.count, 2);
+        assert!(net.choose_move(&SubmitNetMove::Choose(8)).is_none());
+        choice.adjust(5);
+        assert_eq!(choice.count, 3);
+        choice.adjust(-5);
+        assert_eq!(choice.count, 1);
+        assert!(net.choose_move(&SubmitNetMove::Confirm(choice)).is_none());
+        net.token_choice = Some(choice);
+        let confirm = SubmitNetMove::Confirm(choice);
+        let msg = net.choose_move(&confirm).unwrap();
+        assert_eq!((msg.move_index, msg.tokens), (7, Some(1)));
+        assert!(net.choose_move(&confirm).is_none());
+        assert_eq!(
+            net.choose_move(&SubmitNetMove::Choose(8)),
+            Some(SubmitMove::index(8))
+        );
     }
 
     #[test]
