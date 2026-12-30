@@ -14,6 +14,16 @@ use std::io::Cursor;
 use winit::window::Icon;
 
 fn main() {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(document) = web_sys::window().and_then(|window| window.document()) {
+        // Report the loaded Wasm module even if the server has since redeployed.
+        let build = option_env!("CIV_BUILD").unwrap_or("local");
+        document.set_title(&format!("Advanced Civilization — {build}"));
+        if let Some(label) = document.get_element_by_id("client-build") {
+            label.set_text_content(Some(build));
+        }
+    }
+
     App::new()
         .insert_resource(ClearColor(Color::linear_rgb(0.4, 0.4, 0.4)))
         .add_plugins(

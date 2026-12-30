@@ -175,6 +175,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - name: Install rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -190,7 +192,7 @@ jobs:
           rustup target add wasm32-unknown-unknown
       - name: Build Release
         run: |
-          trunk build --release
+          CIV_BUILD="${VERSION} (${GITHUB_SHA:0:7})" trunk build --release
       - name: Optimize Wasm
         uses: NiklasEi/wasm-opt-action@v2
         with:

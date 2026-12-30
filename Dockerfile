@@ -58,7 +58,14 @@ COPY . .
 # host, which getrandom needs to build for wasm at all. Recreate just that
 # one flag here rather than un-ignoring the whole file.
 RUN mkdir -p .cargo && printf '[target.wasm32-unknown-unknown]\nrustflags = ["--cfg", "getrandom_backend=\\"wasm_js\\""]\n' > .cargo/config.toml
-RUN trunk build --release
+# CI can also supply the label for a source archive without Git metadata.
+ARG CIV_BUILD
+RUN if [ -z "$CIV_BUILD" ] && [ -f .git/HEAD ]; then \
+        rev="$(git rev-parse --short HEAD)" || exit 1; \
+        tag="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"; \
+        CIV_BUILD="${tag:-dev} ($rev)"; \
+    fi; \
+    CIV_BUILD="${CIV_BUILD:-local}" trunk build --release
 
 # ── web: static client + internal (non-TLS) path router ────────────────────
 FROM caddy:2 AS web

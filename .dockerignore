@@ -3,7 +3,14 @@
 target
 dist
 mobile
+# Resolve annotated release tags in the builder. Keep config, credentials,
+# hooks and reflogs out of the context. Runtime stages copy only artifacts.
 .git
+!.git/HEAD
+!.git/objects
+!.git/packed-refs
+!.git/refs/heads
+!.git/refs/tags
 *.log
 savegame.json
 docs
