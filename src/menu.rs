@@ -65,7 +65,9 @@ fn setup_menu(
         .display_flex()
         .flex_column()
         .align_items_center()
-        .justify_center()
+        .component::<crate::network_client::touch::ScrollPane>()
+        .overflow_scroll_y()
+        .modify_node(|mut n| n.justify_content = JustifyContent::CenterSafe)
         .gap_px(16.0);
 
     ui.add_text_child("Advanced Civilization", Some(TextStyle::size(48.0)));

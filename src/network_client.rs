@@ -22,6 +22,9 @@ use lightyear::prelude::*;
 use std::sync::Mutex;
 use std::sync::mpsc;
 
+pub(crate) mod touch;
+use touch::board_size;
+
 const TICK_HZ: f64 = 32.0;
 
 /// Where and who. Native reads env (JOIN_URL, SERVER_WS, SERVER_ADDR,
@@ -271,6 +274,21 @@ impl Plugin for NetworkClientPlugin {
             .init_resource::<UsedTokenAuth>()
             .init_resource::<NetMapState>()
             .init_resource::<TradeDraft>()
+            .add_systems(
+                First,
+                touch::scroll
+                    .in_set(bevy::picking::PickingSystems::PostInput)
+                    .run_if(|state: Res<State<GameState>>| {
+                        matches!(
+                            state.get(),
+                            GameState::Online | GameState::OnlineSetup | GameState::Menu
+                        )
+                    }),
+            )
+            .add_systems(
+                PostUpdate,
+                touch::layout.before(bevy::ui::UiSystems::Prepare),
+            )
             .add_systems(OnEnter(GameState::Online), start_join)
             .add_systems(Update, auto_online.run_if(in_state(GameState::Menu)))
             .add_systems(OnExit(GameState::Online), disconnect_and_cleanup)
@@ -608,29 +626,63 @@ fn spawn_net_map(
 }
 
 fn map_frame(size: Vec2) -> (Vec3, f32) {
-    let width = (size.x - PANEL_WIDTH).max(1.0);
-    let scale = (MAP_SIZE.x / width).max(MAP_SIZE.y / size.y.max(1.0)) * 1.05;
-    // Shift the camera right by half the panel, in world units.
-    (MAP_CENTER + Vec3::X * PANEL_WIDTH * scale * 0.5, scale)
+    let board = board_size(size);
+    let scale = (MAP_SIZE.x / board.x.max(1.)).max(MAP_SIZE.y / board.y.max(1.)) * 1.05;
+    (
+        MAP_CENTER + ((size - board) * Vec2::new(0.5, -0.5) * scale).extend(0.),
+        scale,
+    )
 }
 
 fn frame_online_map(
     mut camera: Query<(&mut Transform, &mut Projection), With<crate::civilization::GameCamera>>,
     windows: Query<&Window>,
+    touches: Res<Touches>,
+    state: Res<State<GameState>>,
+    mut last_size: Local<Vec2>,
+    mut pair: Local<Option<([u64; 2], [Vec2; 2])>>,
 ) {
     let Ok(window) = windows.single() else { return };
     let Ok((mut transform, mut projection)) = camera.single_mut() else {
         return;
     };
-    let (center, scale) = map_frame(Vec2::new(window.width(), window.height()));
-    if transform.translation != center {
+    let size = window.size();
+    if size != *last_size || state.is_changed() {
+        *last_size = size;
+        *pair = None;
+        let (center, scale) = map_frame(size);
         transform.translation = center;
+        if let Projection::Orthographic(ortho) = &mut *projection {
+            ortho.scale = scale;
+        }
     }
-    if let Projection::Orthographic(ortho) = projection.as_ref()
-        && ortho.scale != scale
+    let mut fingers = touches.iter();
+    let (Some(a), Some(b), None) = (fingers.next(), fingers.next(), fingers.next()) else {
+        *pair = None;
+        return;
+    };
+    let (a, b) = if a.id() < b.id() { (a, b) } else { (b, a) };
+    if ![a, b]
+        .iter()
+        .all(|t| t.start_position().cmplt(board_size(size)).all())
+    {
+        *pair = None;
+        return;
+    }
+    let ids = [a.id(), b.id()];
+    let points = [a.position(), b.position()];
+    if let Some((prev, old)) = pair.replace((ids, points))
+        && prev == ids
+        && old != points
         && let Projection::Orthographic(ortho) = &mut *projection
     {
-        ortho.scale = scale;
+        touch::gesture(
+            &mut transform.translation,
+            &mut ortho.scale,
+            size,
+            old,
+            points,
+        );
     }
 }
 
@@ -760,18 +812,18 @@ struct MapTap {
 }
 
 impl MapTap {
-    fn update(&mut self, touch: &TouchInput, panel_left: f32) -> Option<Vec2> {
+    fn update(&mut self, touch: &TouchInput, board: Vec2) -> Option<Vec2> {
         let pos = touch.position;
         match touch.phase {
             TouchPhase::Started => {
-                self.origin = (self.fingers.is_empty() && pos.x < panel_left).then_some(pos);
+                self.origin = (self.fingers.is_empty() && pos.cmplt(board).all()).then_some(pos);
                 self.fingers.push(touch.id);
             }
             TouchPhase::Moved | TouchPhase::Ended | TouchPhase::Canceled => {
                 if !self.fingers.contains(&touch.id) {
                     return None;
                 }
-                if pos.x >= panel_left || self.origin.is_some_and(|p| p.distance(pos) > 12.0) {
+                if !pos.cmplt(board).all() || self.origin.is_some_and(|p| p.distance(pos) > 12.0) {
                     self.origin = None;
                 }
                 if touch.phase != TouchPhase::Moved {
@@ -799,11 +851,11 @@ fn handle_map_click(
     mut submit: MessageWriter<SubmitNetMove>,
 ) {
     let Ok(window) = windows.single() else { return };
-    let panel_left = window.width() - PANEL_WIDTH;
+    let board = board_size(window.size());
     let touching = !touches.is_empty() || !tap.fingers.is_empty();
     let mut cursor = None;
     for touch in touches.read() {
-        let point = tap.update(touch, panel_left);
+        let point = tap.update(touch, board);
         if net.moves.is_empty() {
             tap.origin = None;
         }
@@ -813,7 +865,7 @@ fn handle_map_click(
         cursor = window.cursor_position();
     }
     let Some(cursor) = cursor else { return };
-    if net.token_choice.is_some() || net.moves.is_empty() || cursor.x >= panel_left {
+    if net.token_choice.is_some() || net.moves.is_empty() || !cursor.cmplt(board).all() {
         return;
     }
     let Ok((camera, cam_tf)) = camera_q.single() else {
@@ -1117,7 +1169,7 @@ fn token_controls(ui: &mut UIBuilder, net: &NetGame, choice: TokenChoice) {
         ui.add_button_observe(
             label,
             |b| {
-                b.size(px(420.0), px(44.0)).font_size(18.0);
+                b.size(percent(100.), px(56.0)).font_size(18.0);
             },
             move |_: On<bevy::ui_widgets::Activate>, mut net: ResMut<NetGame>| {
                 if let Some(pick) = &mut net.token_choice {
@@ -1130,7 +1182,7 @@ fn token_controls(ui: &mut UIBuilder, net: &NetGame, choice: TokenChoice) {
     ui.add_button_observe(
         format!("Confirm {} of {} tokens", choice.count, choice.max),
         |b| {
-            b.size(px(420.0), px(44.0)).font_size(18.0);
+            b.size(percent(100.), px(56.0)).font_size(18.0);
         },
         move |_: On<bevy::ui_widgets::Activate>, mut out: MessageWriter<SubmitNetMove>| {
             out.write(SubmitNetMove::Confirm(choice));
@@ -1139,7 +1191,7 @@ fn token_controls(ui: &mut UIBuilder, net: &NetGame, choice: TokenChoice) {
     ui.add_button_observe(
         "Cancel",
         |b| {
-            b.size(px(420.0), px(44.0)).font_size(18.0);
+            b.size(percent(100.), px(56.0)).font_size(18.0);
         },
         |_: On<bevy::ui_widgets::Activate>, mut net: ResMut<NetGame>| {
             net.token_choice = None;
@@ -1216,7 +1268,9 @@ fn rebuild_online_ui(
     ui.component::<OnlineUiRoot>()
         .absolute_position()
         .right(px(0.0))
-        .top(px(0.0))
+        .bottom(px(0.0))
+        .component::<touch::ScrollPane>()
+        .overflow_scroll_y()
         .width(px(PANEL_WIDTH))
         .height_percent(100.0)
         .display_flex()
@@ -1279,7 +1333,7 @@ fn rebuild_online_ui(
             ui.add_button_observe(
                 "Copy invite link",
                 |btn| {
-                    btn.size(px(220.0), px(36.0)).font_size(18.0);
+                    btn.size(px(220.0), px(48.0)).font_size(18.0);
                 },
                 move |_: On<bevy::ui_widgets::Activate>,
                       clipboard: Option<ResMut<bevy::clipboard::Clipboard>>| {
@@ -1323,7 +1377,7 @@ fn rebuild_online_ui(
             ui.add_button_observe(
                 format!("More moves (page {} of {pages})", page + 1),
                 |btn| {
-                    btn.size(px(420.0), px(44.0)).font_size(16.0);
+                    btn.size(percent(100.), px(56.0)).font_size(16.0);
                 },
                 move |_: On<bevy::ui_widgets::Activate>, mut net: ResMut<NetGame>| {
                     net.move_page = (page + 1) % pages;
@@ -1342,7 +1396,7 @@ fn rebuild_online_ui(
             ui.add_button_observe(
                 label,
                 |btn| {
-                    btn.size(px(420.0), px(44.0)).font_size(16.0);
+                    btn.size(percent(100.), px(56.0)).font_size(16.0);
                 },
                 move |_: On<bevy::ui_widgets::Activate>,
                       mut writer: MessageWriter<SubmitNetMove>| {
@@ -1388,7 +1442,7 @@ fn rebuild_online_ui(
     ui.add_button_observe(
         "Leave game",
         |btn| {
-            btn.size(px(200.0), px(40.0)).font_size(20.0);
+            btn.size(px(200.0), px(48.0)).font_size(20.0);
         },
         |_: On<bevy::ui_widgets::Activate>, mut next_state: ResMut<NextState<GameState>>| {
             next_state.set(GameState::Menu);
@@ -1498,15 +1552,16 @@ mod tests {
     #[test]
     fn online_map_fits_beside_panel_after_rotation() {
         for size in [
+            Vec2::new(390., 844.),
             Vec2::new(1024.0, 768.0),
             Vec2::new(768.0, 1024.0),
             Vec2::new(1920.0, 720.0),
         ] {
             let (camera, scale) = map_frame(size);
-            let center = size * 0.5 + (MAP_CENTER - camera).truncate() / scale;
+            let center = size * 0.5 + (MAP_CENTER - camera).truncate() * Vec2::new(1., -1.) / scale;
             let half = MAP_SIZE * 0.5 / scale;
-            assert!(center.x >= half.x && center.x + half.x <= size.x - PANEL_WIDTH);
-            assert!(center.y >= half.y && center.y + half.y <= size.y);
+            assert!(center.x >= half.x && center.x + half.x <= board_size(size).x);
+            assert!(center.y >= half.y && center.y + half.y <= board_size(size).y);
         }
     }
 
@@ -1523,7 +1578,7 @@ mod tests {
                     window: Entity::PLACEHOLDER,
                     force: None,
                 },
-                500.0,
+                Vec2::splat(500.0),
             )
         };
         assert_eq!(send(1, Started, 100.0), None);

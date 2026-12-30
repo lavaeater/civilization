@@ -13,6 +13,8 @@ body {
 .game-container {
     width: 100vw;
     height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
     display: flex;
     justify-content: center;
     align-items: center;
@@ -75,4 +77,17 @@ body {
 /* The browser hides its own controls in fullscreen; hide our button too. */
 :fullscreen #fullscreen-btn {
     display: none;
+}
+
+@media (pointer: coarse) {
+    #fullscreen-btn {
+        min-height: 44px;
+        min-width: 44px;
+        font-size: 0;
+    }
+
+    #fullscreen-btn::before {
+        content: "⛶";
+        font-size: 24px;
+    }
 }

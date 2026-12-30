@@ -201,7 +201,9 @@ fn spawn_setup_screen(
         .display_flex()
         .flex_column()
         .align_items_center()
-        .justify_center()
+        .component::<crate::network_client::touch::ScrollPane>()
+        .overflow_scroll_y()
+        .modify_node(|mut n| n.justify_content = JustifyContent::CenterSafe)
         .gap_px(14.0)
         .bg_color(Color::srgba(0.05, 0.1, 0.15, 0.97));
 
@@ -211,7 +213,12 @@ fn spawn_setup_screen(
     text_field(&mut ui, &settings.player_name, 24, NameField);
 
     ui.add_row(|columns| {
-        columns.gap_px(60.0).margin_top(px(20.0));
+        columns
+            .width_percent(100.)
+            .justify_center()
+            .modify_node(|mut n| n.flex_wrap = FlexWrap::Wrap)
+            .gap_px(24.0)
+            .margin_top(px(20.0));
 
         // ── Create ───────────────────────────────────────────────────────
         columns.add_column(|col| {

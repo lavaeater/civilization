@@ -61,7 +61,7 @@ fn button<M>(
     ui.add_button_observe(
         label,
         |b| {
-            b.size(px(420.0), px(44.0)).font_size(16.0);
+            b.size(percent(100.), px(56.0)).font_size(16.0);
         },
         handler,
     );
