@@ -17,7 +17,7 @@ fn main() {
     #[cfg(target_arch = "wasm32")]
     if let Some(document) = web_sys::window().and_then(|window| window.document()) {
         // Report the loaded Wasm module even if the server has since redeployed.
-        let build = option_env!("CIV_BUILD").unwrap_or("local");
+        let build = adv_civ::CLIENT_BUILD;
         document.set_title(&format!("Advanced Civilization — {build}"));
         if let Some(label) = document.get_element_by_id("client-build") {
             label.set_text_content(Some(build));
@@ -30,7 +30,7 @@ fn main() {
             DefaultPlugins
                 .set(WindowPlugin {
                     primary_window: Some(Window {
-                        title: "Bevy game".to_string(), // ToDo
+                        title: format!("Advanced Civilization — {}", adv_civ::CLIENT_BUILD),
                         // Bind to canvas included in `index.html`
                         canvas: Some("#bevy".to_owned()),
                         fit_canvas_to_parent: true,

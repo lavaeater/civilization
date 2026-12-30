@@ -208,6 +208,7 @@ fn spawn_setup_screen(
         .bg_color(Color::srgba(0.05, 0.1, 0.15, 0.97));
 
     ui.add_text_child("Play Online", Some(TextStyle::size(44.0)));
+    crate::menu::add_build_label(&mut ui);
 
     ui.add_text_child("Your name", Some(TextStyle::size(20.0)));
     text_field(&mut ui, &settings.player_name, 24, NameField);

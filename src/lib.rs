@@ -1,5 +1,11 @@
 #![allow(clippy::type_complexity)]
 
+/// Compiled into the client so an open tab retains its own version after a deployment.
+pub const CLIENT_BUILD: &str = match option_env!("CIV_BUILD") {
+    Some(build) => build,
+    None => "local",
+};
+
 pub mod agent_api;
 pub mod audio;
 pub mod civilization;

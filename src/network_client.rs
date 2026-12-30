@@ -1290,6 +1290,7 @@ fn rebuild_online_ui(
         (None, false) => "Connecting…".into(),
     };
     ui.add_text_child(title, Some(TextStyle::size(28.0)));
+    crate::menu::add_build_label(&mut ui);
     if let Some(phase) = &net.phase {
         ui.add_text_child(format!("Phase: {phase:?}"), Some(TextStyle::size(20.0)));
     }

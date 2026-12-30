@@ -13,6 +13,13 @@ use bevy::{
 };
 use lava_ui_builder::{LavaTheme, TextStyle, UIBuilder};
 
+pub(crate) fn add_build_label(ui: &mut UIBuilder) {
+    ui.add_text_child(
+        format!("Client {}", crate::CLIENT_BUILD),
+        Some(TextStyle::size(18.0)),
+    );
+}
+
 pub struct MenuPlugin;
 
 impl Plugin for MenuPlugin {
@@ -71,6 +78,7 @@ fn setup_menu(
         .gap_px(16.0);
 
     ui.add_text_child("Advanced Civilization", Some(TextStyle::size(48.0)));
+    add_build_label(&mut ui);
 
     ui.add_button_observe(
         "Play",
@@ -190,6 +198,7 @@ fn spawn_victory_screen(
         .gap_px(10.0);
 
     ui.add_text_child("Game Over", Some(TextStyle::size(48.0)));
+    add_build_label(&mut ui);
 
     if let Some((winner, score, _)) = result.standings.first() {
         ui.add_text_child(
@@ -288,6 +297,7 @@ fn spawn_pause_menu(commands: Commands, _theme: &UiTheme) {
         .gap_px(16.0);
 
     ui.add_text_child("Paused", Some(TextStyle::size(48.0)));
+    add_build_label(&mut ui);
 
     ui.add_button_observe(
         "Resume",
