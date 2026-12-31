@@ -15,6 +15,8 @@ pub mod network_client;
 pub mod online_setup;
 pub mod player;
 pub mod stupid_ai;
+#[cfg(any(target_arch = "wasm32", test))]
+mod web_touch;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
@@ -140,6 +142,8 @@ const UI_FONT: &[u8] = include_bytes!("../assets/fonts/FiraMono-Medium.ttf");
 
 impl Plugin for GamePlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(target_arch = "wasm32")]
+        web_touch::install(app);
         if let Some(mut fonts) = app.world_mut().get_resource_mut::<Assets<Font>>() {
             let _ = fonts.insert(AssetId::default(), Font::from_bytes(UI_FONT.to_vec()));
         }

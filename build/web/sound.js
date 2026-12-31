@@ -49,7 +49,7 @@
         // Checking count > 0 ensures that the user interaction happens AFTER the game started up
         if (count > 0 && count === audioContextList.length) {
             userInputMessageNames.forEach((eventName) => {
-                document.removeMessageListener(eventName, resumeAllContexts);
+                document.removeEventListener(eventName, resumeAllContexts);
             });
         }
     }
@@ -57,6 +57,6 @@
     // We bind the resume function for each user interaction
     // event on the page
     userInputMessageNames.forEach((eventName) => {
-        document.addMessageListener(eventName, resumeAllContexts);
+        document.addEventListener(eventName, resumeAllContexts);
     });
 })();

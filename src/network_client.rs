@@ -634,7 +634,7 @@ fn map_frame(size: Vec2) -> (Vec3, f32) {
     )
 }
 
-fn frame_online_map(
+pub(crate) fn frame_online_map(
     mut camera: Query<(&mut Transform, &mut Projection), With<crate::civilization::GameCamera>>,
     windows: Query<&Window>,
     touches: Res<Touches>,
