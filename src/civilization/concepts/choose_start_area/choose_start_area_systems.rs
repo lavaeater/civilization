@@ -6,7 +6,7 @@ use crate::civilization::concepts::choose_start_area::choose_start_area_componen
 use crate::civilization::concepts::save_game::LoadingFromSave;
 use crate::stupid_ai::{AgentControlled, IsHuman};
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
+
 use rand::seq::IndexedRandom;
 
 const CLICK_RADIUS: f32 = 30.0;
@@ -115,22 +115,17 @@ pub fn draw_start_area_choice_gizmos(
 /// A single click on one of the highlighted eligible areas both chooses and
 /// confirms it -- no separate confirm step needed.
 pub fn handle_start_area_click(
-    mouse_button: Res<ButtonInput<MouseButton>>,
-    windows: Query<&Window, With<PrimaryWindow>>,
+    click: crate::board_input::BoardClick,
     camera_query: Query<(&Camera, &GlobalTransform), With<GameCamera>>,
     transforms: Query<&Transform>,
     human_waiting: Query<Entity, (With<IsHuman>, With<AwaitingStartAreaSelection>)>,
     mut state: ResMut<StartAreaSelectionState>,
     mut commands: Commands,
 ) {
-    if !mouse_button.just_pressed(MouseButton::Left) {
-        return;
-    }
     let Ok(player) = human_waiting.single() else {
         return;
     };
-    let Ok(window) = windows.single() else { return };
-    let Some(cursor_pos) = window.cursor_position() else {
+    let Some(cursor_pos) = click.position() else {
         return;
     };
     let Ok((camera, camera_transform)) = camera_query.single() else {

@@ -574,6 +574,11 @@ fn fit_map_camera_on_resize(
 
 fn handle_map_camera_controls(
     keyboard: Res<ButtonInput<KeyCode>>,
+    touches: Res<bevy::prelude::Touches>,
+    mut focus: ResMut<CameraFocusQueue>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    map: Option<Res<MapViewConfig>>,
+    mut pinch: bevy::prelude::Local<crate::board_input::Pinch>,
     time: Res<Time>,
     mut camera: Query<(&mut Projection, &mut Transform), With<GameCamera>>,
 ) {
@@ -585,6 +590,25 @@ fn handle_map_camera_controls(
         return;
     };
 
+    if let (Ok(window), Some(map)) = (windows.single(), map)
+        && let Some((old, new)) = pinch.motion(&touches, window.size())
+    {
+        focus.clear();
+        let size = window.size();
+        let fit = (map.map_size / size.max(Vec2::ONE)).max_element() * 1.02;
+        crate::board_input::pan_zoom(
+            &mut transform.translation,
+            &mut ortho.scale,
+            size,
+            fit,
+            old,
+            new,
+        );
+        let limit = (size * (fit - ortho.scale) * 0.5).extend(0.);
+        transform.translation = transform
+            .translation
+            .clamp(map.map_center - limit, map.map_center + limit);
+    }
     let dt = time.delta_secs();
 
     // Zoom controls: Z to zoom in, X to zoom out

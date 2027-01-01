@@ -9,6 +9,7 @@ use crate::stupid_ai::IsHuman;
 pub struct StartAreaBannerRoot;
 
 pub fn spawn_start_area_banner(
+    windows: Query<&Window>,
     human_waiting: Query<Entity, (With<IsHuman>, Added<AwaitingStartAreaSelection>)>,
     existing: Query<Entity, With<StartAreaBannerRoot>>,
     commands: Commands,
@@ -31,9 +32,23 @@ pub fn spawn_start_area_banner(
         .z_index(Z_DIALOG)
         .bg_color(Color::srgba(0.05, 0.1, 0.15, 0.93));
 
+    let compact = windows.single().is_ok_and(|w| w.width() < 1000.);
+    if compact {
+        ui.top(Val::Auto)
+            .bottom(px(160.))
+            .left(percent(5.))
+            .width_percent(90.);
+    }
     ui.add_text_child(
-        "Choose your starting area -- click one of the highlighted areas",
-        Some(TextStyle::size_color(14.0, Color::srgb(0.4, 1.0, 0.5))),
+        if compact {
+            "Pinch to zoom. Tap a green circle to start."
+        } else {
+            "Choose your starting area -- click one of the highlighted areas"
+        },
+        Some(TextStyle::size_color(
+            if compact { 26. } else { 14. },
+            Color::srgb(0.4, 1.0, 0.5),
+        )),
     );
 
     ui.build();

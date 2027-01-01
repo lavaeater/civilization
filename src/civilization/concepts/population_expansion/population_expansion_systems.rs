@@ -14,11 +14,9 @@ use crate::civilization::game_moves::{AvailableMoves, GameMove};
 use crate::loading::TextureAssets;
 use crate::stupid_ai::IsHuman;
 use bevy::prelude::{
-    ButtonInput, Camera, Commands, Entity, GlobalTransform, Has, MessageReader, MessageWriter,
-    MouseButton, Name, NextState, Query, Res, ResMut, Sprite, Transform, Vec3, Window, With,
-    Without, debug, default, info, warn,
+    Camera, Commands, Entity, GlobalTransform, Has, MessageReader, MessageWriter, Name, NextState,
+    Query, Res, ResMut, Sprite, Transform, Vec3, With, Without, debug, default, info, warn,
 };
-use bevy::window::PrimaryWindow;
 
 pub fn check_area_population_expansion_eligibility(
     mut expansion_check_event: MessageReader<CheckPlayerExpansionEligibility>,
@@ -473,8 +471,7 @@ pub fn clear_pop_exp_highlights_on_exit(
 
 /// Handle mouse clicks on highlighted PopExp areas to execute the expansion.
 pub fn handle_pop_exp_area_click(
-    mouse_button: Res<ButtonInput<MouseButton>>,
-    windows: Query<&Window, With<PrimaryWindow>>,
+    click: crate::board_input::BoardClick,
     camera_query: Query<(&Camera, &GlobalTransform), With<GameCamera>>,
     highlighted_areas: Query<(Entity, &Transform, &PopExpAreaHighlight), With<GameArea>>,
     available_moves_query: Query<&AvailableMoves>,
@@ -483,12 +480,7 @@ pub fn handle_pop_exp_area_click(
     // Click is considered a hit if it lands within this radius of an area.
     const CLICK_RADIUS: f32 = 30.0;
 
-    if !mouse_button.just_pressed(MouseButton::Left) {
-        return;
-    }
-
-    let Ok(window) = windows.single() else { return };
-    let Some(cursor_pos) = window.cursor_position() else {
+    let Some(cursor_pos) = click.position() else {
         return;
     };
     let Ok((camera, camera_transform)) = camera_query.single() else {

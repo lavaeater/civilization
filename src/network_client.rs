@@ -274,6 +274,7 @@ impl Plugin for NetworkClientPlugin {
             .init_resource::<UsedTokenAuth>()
             .init_resource::<NetMapState>()
             .init_resource::<TradeDraft>()
+            .init_resource::<crate::board_input::BoardTap>()
             .add_systems(
                 First,
                 touch::scroll
@@ -281,7 +282,10 @@ impl Plugin for NetworkClientPlugin {
                     .run_if(|state: Res<State<GameState>>| {
                         matches!(
                             state.get(),
-                            GameState::Online | GameState::OnlineSetup | GameState::Menu
+                            GameState::Online
+                                | GameState::OnlineSetup
+                                | GameState::Menu
+                                | GameState::Playing
                         )
                     }),
             )
@@ -640,7 +644,7 @@ pub(crate) fn frame_online_map(
     touches: Res<Touches>,
     state: Res<State<GameState>>,
     mut last_size: Local<Vec2>,
-    mut pair: Local<Option<([u64; 2], [Vec2; 2])>>,
+    mut pair: Local<crate::board_input::Pinch>,
 ) {
     let Ok(window) = windows.single() else { return };
     let Ok((mut transform, mut projection)) = camera.single_mut() else {
@@ -649,31 +653,14 @@ pub(crate) fn frame_online_map(
     let size = window.size();
     if size != *last_size || state.is_changed() {
         *last_size = size;
-        *pair = None;
+        *pair = default();
         let (center, scale) = map_frame(size);
         transform.translation = center;
         if let Projection::Orthographic(ortho) = &mut *projection {
             ortho.scale = scale;
         }
     }
-    let mut fingers = touches.iter();
-    let (Some(a), Some(b), None) = (fingers.next(), fingers.next(), fingers.next()) else {
-        *pair = None;
-        return;
-    };
-    let (a, b) = if a.id() < b.id() { (a, b) } else { (b, a) };
-    if ![a, b]
-        .iter()
-        .all(|t| t.start_position().cmplt(board_size(size)).all())
-    {
-        *pair = None;
-        return;
-    }
-    let ids = [a.id(), b.id()];
-    let points = [a.position(), b.position()];
-    if let Some((prev, old)) = pair.replace((ids, points))
-        && prev == ids
-        && old != points
+    if let Some((old, points)) = pair.motion(&touches, board_size(size))
         && let Projection::Orthographic(ortho) = &mut *projection
     {
         touch::gesture(

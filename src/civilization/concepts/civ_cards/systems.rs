@@ -17,6 +17,7 @@ use crate::civilization::{
     PlayerCivilizationCards, PlayerDoneAcquiringCivilizationCards, ProceedToPayment,
     RefreshCivCardsUi, SelectedCardsSummary, ToggleCivCardSelection, TreasuryAdjustButton,
 };
+use crate::network_client::touch::ScrollPane;
 use crate::player::Player;
 use crate::stupid_ai::IsHuman;
 use bevy::asset::{AssetServer, Assets};
@@ -115,7 +116,7 @@ fn build_civ_cards_ui(
             panel
                 .display_flex()
                 .flex_row()
-                .size_scaled(90., 90.)
+                .size_percent(94., 90.)
                 .bg_color(panel_color)
                 .padding_all_px(6.0)
                 .gap_px(4.0);
@@ -125,7 +126,12 @@ fn build_civ_cards_ui(
                 cards_area
                     .display_flex()
                     .flex_row()
-                    .width_scaled(60.)
+                    .width_percent(60.)
+                    .component::<ScrollPane>()
+                    .modify_node(|mut n| {
+                        n.flex_wrap = bevy::prelude::FlexWrap::Wrap;
+                        n.align_items = bevy::prelude::AlignItems::FlexStart;
+                    })
                     .height(percent(100.))
                     .gap_px(2.0)
                     .overflow_scroll_y();
@@ -137,12 +143,14 @@ fn build_civ_cards_ui(
                         col_builder
                             .display_flex()
                             .flex_column()
-                            .width(percent(20.0))
-                            .height(percent(100.))
+                            .modify_node(|mut n| {
+                                n.flex_basis = Val::Percent(19.);
+                                n.min_width = Val::Px(200.);
+                                n.flex_grow = 1.;
+                            })
                             .bg_color(col_color)
                             .padding_all_px(3.0)
                             .row_gap_px(3.0)
-                            .overflow_scroll_y()
                             .border_radius_all_px(2.0);
 
                         col_builder.with_child(|header| {
@@ -176,7 +184,9 @@ fn build_civ_cards_ui(
                 sidebar
                     .display_flex()
                     .flex_column()
-                    .width_scaled(40.)
+                    .width_percent(40.)
+                    .component::<ScrollPane>()
+                    .overflow_scroll_y()
                     .height(percent(100.))
                     .bg_color(Color::srgba(0.12, 0.12, 0.15, 0.95))
                     .padding_all_px(6.0)
@@ -266,19 +276,23 @@ fn build_civ_cards_ui(
                     // Proceed to payment button
                     if !selection_state.selected_cards.is_empty() {
                         buttons.add_button_observe(
-                        "Proceed to Payment",
-                        |_btn| {},
-                        |_: On<Activate>, mut proceed_writer: MessageWriter<ProceedToPayment>| {
-                            proceed_writer.write(ProceedToPayment);
-                        },
-                    );
+                            "Proceed to Payment",
+                            |btn| {
+                                btn.size(percent(100.), Val::Px(88.)).font_size(22.);
+                            },
+                            |_: On<Activate>, mut proceed_writer: MessageWriter<ProceedToPayment>| {
+                                proceed_writer.write(ProceedToPayment);
+                            },
+                        );
                     }
 
                     // Done button (skip purchasing)
                     let player_entity = selection_state.player_entity;
                     buttons.add_button_observe(
                         "Done (Skip)",
-                        |_btn| {},
+                        |btn| {
+                            btn.size(percent(100.), Val::Px(88.)).font_size(22.);
+                        },
                         move |_: On<Activate>,
                               mut done_writer: MessageWriter<
                             PlayerDoneAcquiringCivilizationCards,
@@ -518,7 +532,9 @@ fn build_payment_ui(
         panel
             .display_flex()
             .flex_column()
-            .size(percent(80.), percent(80.))
+            .size(percent(90.), percent(80.))
+            .component::<ScrollPane>()
+            .overflow_scroll_y()
             .bg_color(panel_color)
             .padding_all_px(20.0)
             .row_gap_px(16.0)

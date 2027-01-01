@@ -319,9 +319,8 @@ pub fn draw_movement_arrows(
 
 /// Click an arrow's target to pick it. Shift-click sails where land also goes.
 pub fn handle_movement_target_click(
-    mouse_button: Res<ButtonInput<MouseButton>>,
+    click: crate::board_input::BoardClick,
     keys: Res<ButtonInput<KeyCode>>,
-    windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<GameCamera>>,
     humans: Query<&AvailableMoves, (With<IsHuman>, With<PerformingMovement>)>,
     human_entity: Query<Entity, (With<IsHuman>, With<PerformingMovement>)>,
@@ -329,9 +328,9 @@ pub fn handle_movement_target_click(
     ui_button_hover: Query<&Hovered, With<WidgetsButton>>,
     mut selection: ResMut<MovementSelectionState>,
 ) {
-    if !mouse_button.just_pressed(MouseButton::Left) {
+    let Some(position) = click.position() else {
         return;
-    }
+    };
     // The controls panel sits over the board; a click on its buttons must
     // not also pick whatever area is underneath.
     if ui_button_hover.iter().any(|hovered| hovered.0) {
@@ -341,7 +340,14 @@ pub fn handle_movement_target_click(
         return;
     };
     let options = focused_options(&humans, &selection);
-    let Some(target) = hovered_target(&options, cursor_world(&windows, &camera), &areas) else {
+    let Ok((cam, tf)) = camera.single() else {
+        return;
+    };
+    let Some(target) = hovered_target(
+        &options,
+        cam.viewport_to_world_2d(tf, position).ok(),
+        &areas,
+    ) else {
         return;
     };
     let prefer_sea = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);

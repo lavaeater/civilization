@@ -114,6 +114,7 @@ pub fn spawn_movement_controls_ui(
         let mut builder = UIBuilder::new(commands, Some(theme));
         builder
             .component::<MovementUiRoot>()
+            .insert(crate::civilization::ui::buttons::BoardPanel::Movement)
             .z_index(Z_ACTION_UI)
             .absolute_position()
             .top(percent(58.0))

@@ -8,6 +8,7 @@ pub const CLIENT_BUILD: &str = match option_env!("CIV_BUILD") {
 
 pub mod agent_api;
 pub mod audio;
+mod board_input;
 pub mod civilization;
 pub mod loading;
 pub mod menu;

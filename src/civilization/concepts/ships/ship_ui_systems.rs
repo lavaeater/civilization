@@ -32,6 +32,7 @@ pub fn spawn_ship_construction_ui(
         .padding_all_px(8.0)
         .gap_px(4.0)
         .bg_color(Color::srgba(0.05, 0.1, 0.2, 0.93))
+        .insert(crate::civilization::ui::buttons::BoardPanel::Construction)
         .z_index(Z_ACTION_UI);
 
     // Title

@@ -26,6 +26,15 @@ pub(super) fn layout(
     mut previous: Local<Option<f32>>,
 ) {
     let Ok(window) = windows.single() else { return };
+    for list in &panes {
+        for entity in list.iter() {
+            if let Ok(mut node) = children.get_mut(entity)
+                && node.flex_shrink != 0.
+            {
+                node.flex_shrink = 0.;
+            }
+        }
+    }
     let size = window.size();
     let board = board_size(size);
     let factor = match state.get() {
@@ -64,15 +73,6 @@ pub(super) fn layout(
     if scale.0 != factor {
         scale.0 = factor;
     }
-    for list in &panes {
-        for entity in list.iter() {
-            if let Ok(mut node) = children.get_mut(entity)
-                && node.flex_shrink != 0.
-            {
-                node.flex_shrink = 0.;
-            }
-        }
-    }
 }
 
 pub(super) struct Contact {
@@ -86,13 +86,15 @@ pub(super) fn scroll(
     mut commands: Commands,
     pressed: Query<Entity, With<bevy::ui::Pressed>>,
     mut events: MessageMutator<PointerInput>,
+    mut tap: ResMut<crate::board_input::BoardTap>,
     mut active: Local<std::collections::HashMap<u64, Contact>>,
     windows: Query<&Window>,
     state: Res<State<GameState>>,
     scale: Res<UiScale>,
-    mut panes: Query<(&mut ScrollPosition, &ComputedNode), With<ScrollPane>>,
+    mut panes: Query<(&mut ScrollPosition, &ComputedNode, &UiGlobalTransform), With<ScrollPane>>,
 ) {
     let Ok(window) = windows.single() else { return };
+    tap.0 = None;
     let board = board_size(window.size());
     for event in events.read() {
         let PointerId::Touch(id) = event.pointer_id else {
@@ -121,7 +123,13 @@ pub(super) fn scroll(
                     if contact.panel
                         && single
                         && contact.canceled
-                        && let Ok((mut scroll, node)) = panes.single_mut()
+                        && let Some((mut scroll, node, _)) =
+                            panes.iter_mut().find(|(_, node, transform)| {
+                                node.contains_point(
+                                    **transform,
+                                    contact.start * window.scale_factor(),
+                                )
+                            })
                     {
                         let max = ((node.content_size().y - node.size().y)
                             * node.inverse_scale_factor())
@@ -131,16 +139,21 @@ pub(super) fn scroll(
                 }
             }
             PointerAction::Release(_) | PointerAction::Cancel => {
-                if active
-                    .remove(&id)
-                    .is_some_and(|c| c.canceled || pos.distance(c.start) > 12.)
-                {
+                let Some(contact) = active.remove(&id) else {
+                    continue;
+                };
+                if contact.canceled || pos.distance(contact.start) > 12. {
                     // Cancel only reaches the current hover target. A swipe can
                     // leave the original button before the finger lifts.
                     for button in &pressed {
                         commands.entity(button).remove::<bevy::ui::Pressed>();
                     }
                     event.action = PointerAction::Cancel;
+                } else if *state.get() == GameState::Playing
+                    && pressed.is_empty()
+                    && matches!(event.action, PointerAction::Release(_))
+                {
+                    tap.0 = Some(pos);
                 }
             }
             _ => {}
@@ -155,12 +168,9 @@ pub(super) fn gesture(
     old: [Vec2; 2],
     new: [Vec2; 2],
 ) {
-    let span = |p: [Vec2; 2]| p[0].distance(p[1]).max(8.);
-    let offset = |p: [Vec2; 2]| (p[0] + p[1] - size) * Vec2::new(0.5, -0.5);
     let (home, fit) = map_frame(size);
-    let next = (*scale * span(old) / span(new)).clamp(fit / 24., fit);
-    *center += (offset(old) * *scale - offset(new) * next).extend(0.);
-    *scale = next;
+    crate::board_input::pan_zoom(center, scale, size, fit, old, new);
+    let next = *scale;
     let board = board_size(size);
     let origin = MAP_CENTER + (home - MAP_CENTER) * (next / fit);
     let limit = (board * (fit - next) * 0.5).extend(0.);
@@ -207,6 +217,7 @@ fn button_taps_release_but_swipes_and_two_finger_gestures_cancel() {
     use bevy::picking::pointer::{Location, PointerButton};
     let mut app = App::new();
     app.add_message::<PointerInput>()
+        .init_resource::<crate::board_input::BoardTap>()
         .insert_resource(State::new(GameState::Online))
         .insert_resource(UiScale(1.))
         .add_systems(Update, scroll);
@@ -248,4 +259,46 @@ fn button_taps_release_but_swipes_and_two_finger_gestures_cancel() {
     send(4, 200., down());
     assert!(matches!(send(3, 100., up()), Cancel));
     assert!(matches!(send(4, 200., up()), Cancel));
+}
+
+#[test]
+fn standalone_board_accepts_only_single_taps_outside_pressed_controls() {
+    use crate::board_input::BoardTap;
+    use bevy::picking::pointer::{Location, PointerButton};
+    let mut app = App::new();
+    app.add_message::<PointerInput>()
+        .init_resource::<BoardTap>()
+        .insert_resource(State::new(GameState::Playing))
+        .insert_resource(UiScale(0.5))
+        .add_systems(Update, scroll);
+    app.world_mut().spawn(Window::default());
+    let point = Vec2::new(192., 300.);
+    let send = |app: &mut App, id, action| {
+        app.world_mut().write_message(PointerInput::new(
+            PointerId::Touch(id),
+            Location {
+                target: bevy::camera::NormalizedRenderTarget::None {
+                    width: 390,
+                    height: 844,
+                },
+                position: point,
+            },
+            action,
+        ));
+        app.world_mut().run_schedule(Update);
+        app.world().resource::<BoardTap>().0
+    };
+    let press = PointerAction::Press(PointerButton::Primary);
+    let release = PointerAction::Release(PointerButton::Primary);
+    assert_eq!(send(&mut app, 1, press), None);
+    assert_eq!(send(&mut app, 1, release), Some(point));
+    app.world_mut().run_schedule(Update);
+    assert_eq!(app.world().resource::<BoardTap>().0, None);
+    send(&mut app, 2, press);
+    send(&mut app, 3, press);
+    assert_eq!(send(&mut app, 2, release), None);
+    assert_eq!(send(&mut app, 3, release), None);
+    send(&mut app, 4, press);
+    app.world_mut().spawn(bevy::ui::Pressed);
+    assert_eq!(send(&mut app, 4, release), None);
 }

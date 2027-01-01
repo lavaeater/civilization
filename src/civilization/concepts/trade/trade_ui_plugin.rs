@@ -57,6 +57,7 @@ impl Plugin for TradeUiPlugin {
             .add_systems(
                 Update,
                 (
+                    size_compact_toggles,
                     handle_player_draws_cards,
                     update_trade_cards_header,
                     update_hud_dynamic,
@@ -67,9 +68,38 @@ impl Plugin for TradeUiPlugin {
     }
 }
 
+// The local HUD runs at half scale on phones. Give each toggle a
+// 44 logical pixel tap target and keep the fullscreen control clear.
+fn size_compact_toggles(
+    windows: Query<&Window>,
+    roots: Query<(), With<TradeCardUiRoot>>,
+    parents: Query<&ChildOf>,
+    mut toggles: Query<
+        (Entity, &mut Node, &Children),
+        Added<lava_ui_builder::CollapseToggleButton>,
+    >,
+    mut fonts: Query<&mut TextFont>,
+) {
+    if !windows.single().is_ok_and(|w| w.width() < 1000.) {
+        return;
+    }
+    for (entity, mut node, children) in &mut toggles {
+        if parents.iter_ancestors(entity).any(|p| roots.contains(p)) {
+            node.min_height = px(88.);
+            node.align_items = AlignItems::Center;
+            for child in children.iter() {
+                if let Ok(mut font) = fonts.get_mut(child) {
+                    font.font_size = bevy::text::FontSize::Px(22.);
+                }
+            }
+        }
+    }
+}
+
 // ── Setup ─────────────────────────────────────────────────────────────────────
 
 pub fn setup_trade_ui(
+    windows: Query<&Window>,
     commands: Commands,
     asset_server: Res<AssetServer>,
     mut ui_theme: ResMut<LavaTheme>,
@@ -98,8 +128,16 @@ pub fn setup_trade_ui(
         .padding_all_px(4.0)
         .gap_px(4.0);
 
+    let compact = windows.single().is_ok_and(|w| w.width() < 1000.);
+    if compact {
+        ui.width_percent(100.).modify_node(|mut n| {
+            n.flex_wrap = FlexWrap::Wrap;
+            n.padding.right = px(112.);
+        });
+    }
+
     // ── Card 1: Player Info ───────────────────────────────────────────────────
-    ui.with_collapsible_toggle_at_bottom("Player Info", false, |section| {
+    ui.with_collapsible_toggle_at_bottom("Player Info", compact, |section| {
         section
             .component::<PlayerInfoDisplay>()
             .width_px(220.0)
@@ -109,7 +147,7 @@ pub fn setup_trade_ui(
     });
 
     // ── Card 2: Trade Cards ───────────────────────────────────────────────────
-    ui.with_collapsible_toggle_at_bottom(TRADE_CARDS_TITLE, false, |section| {
+    ui.with_collapsible_toggle_at_bottom(TRADE_CARDS_TITLE, compact, |section| {
         section
             .component::<TradeCardList>()
             .width_px(320.0)
@@ -122,7 +160,7 @@ pub fn setup_trade_ui(
     });
 
     // ── Card 3: Game State (census order) ─────────────────────────────────────
-    ui.with_collapsible_toggle_at_bottom("Game State", false, |section| {
+    ui.with_collapsible_toggle_at_bottom("Game State", compact, |section| {
         section
             .component::<CensusDisplay>()
             .width_px(380.0)
@@ -132,7 +170,7 @@ pub fn setup_trade_ui(
     });
 
     // ── Card 4: Game Activity ─────────────────────────────────────────────────
-    ui.with_collapsible_toggle_at_bottom("Game Activity", false, |section| {
+    ui.with_collapsible_toggle_at_bottom("Game Activity", compact, |section| {
         section
             .component::<ActivityDisplay>()
             .width_px(200.0)

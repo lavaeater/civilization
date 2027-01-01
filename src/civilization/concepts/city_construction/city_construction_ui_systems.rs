@@ -144,6 +144,7 @@ pub fn spawn_city_construction_controls_ui(
                     ..default()
                 },
                 BackgroundColor(Color::srgba(0.1, 0.1, 0.1, 0.9)),
+                crate::civilization::ui::buttons::BoardPanel::Construction,
                 ZIndex(Z_ACTION_UI),
             ))
             .with_children(|parent| {
